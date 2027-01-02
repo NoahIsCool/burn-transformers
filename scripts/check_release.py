@@ -38,11 +38,18 @@ FEATURES = "std,flex,tokenizers,chat-templates,autodiff"
 # Features that add a GPU backend.
 ACCELERATORS = ("metal", "cuda", "rocm")
 GATES = ("source", "msrv", "coverage", "dependencies", "accelerator-compile", "package", "verus", "guides")
+# Packages with a lockfile of their own, and what `cargo test` selects in them. No build of the
+# library compiles them, so they can stop compiling unnoticed when an interface changes.
+# `--all-targets` would also run the programs of `fuzz`, and these have no end.
+STANDALONE_PACKAGES = {"scripts/coverage-layout": [], "fuzz": ["--lib", "--tests"], "server": []}
 MINIMUM_BUILD_FREE_BYTES = 20 * 1024**3
 # crates.io rejects uploads above 10 MiB. The package gate fails well before
 # that, so ordinary growth surfaces as a decision about what to publish rather
 # than as a rejected upload (see package_contents.py for the evidence split).
 PACKAGE_MAX_BYTES = 8 * 1024**2
+# The kinds of files in the package, besides the few that validate_package_listing names. A
+# `.header` is the JSON header of a checkpoint file without its weights, `.lcov` a coverage export.
+PACKAGED_SUFFIXES = frozenset({".rs", ".py", ".md", ".json", ".header", ".lcov"})
 # Public experiments with fixed/random fixtures and numerical assertions. Paper
 # checkpoints have separate explicit preparation/replay protocols; never fetch
 # artifacts as a side effect of checking source code.
@@ -695,9 +702,9 @@ def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bo
     locked = ["--locked"] + (["--offline"] if offline else [])
     feature_args = ["--no-default-features", "--features", FEATURES]
     layout_manifest = ["--manifest-path", str(CRATE / "scripts/coverage-layout/Cargo.toml")]
-    # Both standalone packages share the runtime crate's normal target location.
+    # The standalone packages share the runtime crate's normal target location.
     # This avoids creating a nested build directory inside packaged tool sources.
-    layout_target = ["--target-dir", str(CRATE / "target")]
+    shared_target = ["--target-dir", str(CRATE / "target")]
     if gate == "source":
         # Compile and exercise the optional native Burn Learner integration.
         # Keep the separately bound coverage feature profile explicit above.
@@ -711,10 +718,17 @@ def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bo
             cargo + ["check"] + manifest + locked + ["--no-default-features", "--features", "std"],
             cargo + ["doc"] + manifest + locked + feature_args + ["--no-deps"],
             [sys.executable, "-m", "unittest", "discover", "-s", str(CRATE / "scripts/tests"), "-v"],
-            cargo + ["fmt"] + layout_manifest + ["--check"],
-            cargo + ["clippy"] + layout_manifest + locked + layout_target + ["--all-targets", "--", "-D", "warnings"],
-            cargo + ["test"] + layout_manifest + locked + layout_target,
-            cargo + ["build"] + layout_manifest + locked + layout_target,
+            *[
+                cargo + command
+                for package, tests in STANDALONE_PACKAGES.items()
+                for package_manifest in [["--manifest-path", str(CRATE / package / "Cargo.toml")]]
+                for command in (
+                    ["fmt"] + package_manifest + ["--check"],
+                    ["clippy"] + package_manifest + locked + shared_target + ["--all-targets", "--", "-D", "warnings"],
+                    ["test"] + package_manifest + locked + shared_target + tests,
+                )
+            ],
+            cargo + ["build"] + layout_manifest + locked + shared_target,
             [sys.executable, str(CRATE / "scripts/check_documentation.py"),
              "--standards",
              "--classifier", str(CRATE / "target/debug/transformers-coverage-layout"),
@@ -730,7 +744,7 @@ def command_plan(gate: str, output: Path, toolchain: str, msrv: str, offline: bo
     if gate == "msrv":
         return [
             ["cargo", f"+{msrv}", "test"] + manifest + locked + feature_args,
-            ["cargo", f"+{msrv}", "test"] + layout_manifest + locked + layout_target,
+            ["cargo", f"+{msrv}", "test"] + layout_manifest + locked + shared_target,
         ]
     if gate == "coverage":
         return [cargo + ["llvm-cov"] + manifest + locked + feature_args + [
@@ -856,10 +870,11 @@ def validate_package_listing(listing: str) -> int:
     Cargo's slash-free include patterns match at any depth, even below a local
     symlink. Check its actual listing instead of assuming `.gitignore` prevails
     over an explicit package include. Compiler metadata warnings are not paths.
-    Every weight file is rejected, and so are repository-only files:
-    unpublished acceptance campaign directories, recorded mechanistic-study
-    outputs, and the tiny test models with the tests that load them (see
-    ``package_contents.py``).
+    Only the kinds of files in ``PACKAGED_SUFFIXES`` pass, so weights, bytecode
+    and hidden files are rejected whatever their format. So are repository-only
+    files: unpublished acceptance campaign directories, recorded
+    mechanistic-study outputs, and the tiny test models with the tests that load
+    them (see ``package_contents.py``).
     """
 
     allowed_files = {"Cargo.toml", "Cargo.toml.orig", "Cargo.lock", "deny.toml",
@@ -879,14 +894,14 @@ def validate_package_listing(listing: str) -> int:
             raise ValueError(f"unexpected entry below verus/: {raw}")
         if package_contents.is_model_test(path):
             raise ValueError(f"repository-only test models in source package: {raw}")
-        if path.suffix.lower() in {".safetensors", ".bin", ".pt", ".pth", ".bpk", ".gguf", ".pyc", ".pyo"}:
-            raise ValueError(f"runtime artifact in source package: {raw}")
         if ((path.parts[0] == "acceptance" and not package_contents.is_published_evidence(path))
                 or package_contents.is_example_output(path)):
             raise ValueError(f"repository-only evidence in source package: {raw}")
         root_doc = len(path.parts) == 1 and path.suffix == ".md"
         if raw not in allowed_files and not root_doc and path.parts[0] not in allowed_roots:
             raise ValueError(f"unallowlisted package entry: {raw}")
+        if raw not in allowed_files and path.suffix not in PACKAGED_SUFFIXES:
+            raise ValueError(f"unexpected kind of file in source package: {raw}")
         if raw in files:
             raise ValueError(f"duplicate package entry: {raw}")
         files.add(raw)
@@ -911,6 +926,9 @@ def main() -> int:
         raise ValueError("duplicate gate groups would overwrite their evidence")
     if args.coverage_compiler_evidence and "coverage" not in args.gate:
         raise ValueError("--coverage-compiler-evidence requires the coverage gate")
+    if args.offline:
+        # Otherwise rustup downloads a toolchain that is missing, such as the one of the `msrv` gate.
+        os.environ["RUSTUP_AUTO_INSTALL"] = "0"
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
     output = CRATE / "target/release-gates" / stamp
     plan = [(gate, command) for gate in args.gate for command in command_plan(

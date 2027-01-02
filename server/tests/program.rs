@@ -2,9 +2,11 @@
 #![cfg(unix)]
 
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader},
     net::{SocketAddr, TcpListener},
-    process::{Child, ChildStderr, Command, ExitStatus, Stdio},
+    process::{Child, Command, ExitStatus, Stdio},
+    sync::mpsc::{Receiver, channel},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -24,8 +26,8 @@ const KEY_VARIABLE: &str = "TRANSFORMERS_SERVER_API_KEY";
 struct Program {
     /// The process.
     process: Child,
-    /// Its log.
-    log: BufReader<ChildStderr>,
+    /// The lines of its log.
+    log: Receiver<String>,
     /// The part of the log that was read.
     seen: String,
 }
@@ -48,7 +50,15 @@ impl Program {
         command.args(arguments);
         command.env_remove(KEY_VARIABLE).envs(variables);
         let mut process = command.stderr(Stdio::piped()).spawn().unwrap();
-        let log = BufReader::new(process.stderr.take().unwrap());
+        let mut lines = BufReader::new(process.stderr.take().unwrap());
+        let (sender, log) = channel();
+        // A thread of its own reads, so that no test waits forever for a line.
+        thread::spawn(move || {
+            let mut line = String::new();
+            while lines.read_line(&mut line).unwrap() > 0 {
+                let _ = sender.send(core::mem::take(&mut line));
+            }
+        });
         Self {
             process,
             log,
@@ -56,16 +66,35 @@ impl Program {
         }
     }
 
-    /// Reads the log until the program listens, and returns its address.
-    fn address(&mut self) -> SocketAddr {
-        loop {
-            let start = self.seen.len();
-            let read = self.log.read_line(&mut self.seen).unwrap();
-            assert!(read > 0, "the program ended: {}", self.seen);
-            if let Some((_, address)) = self.seen[start..].split_once("listening on http://") {
-                return address.trim().parse().unwrap();
+    /// Reads the log up to a line with this text, and returns what follows it.
+    fn wait_for(&mut self, text: &str) -> String {
+        while let Ok(line) = self.log.recv_timeout(PATIENCE) {
+            self.seen += &line;
+            if let Some((_, rest)) = line.split_once(text) {
+                return rest.trim().to_owned();
             }
         }
+        panic!("`{text}` is not in the log: {}", self.seen);
+    }
+
+    /// Waits until the program listens, and returns its address.
+    fn address(&mut self) -> SocketAddr {
+        self.wait_for("listening on http://").parse().unwrap()
+    }
+
+    /// Tells whether the program can receive the signal of Ctrl-C.
+    ///
+    /// Some shells block it in everything that they start in the background,
+    /// and the program inherits that from the tests. Linux reports it. macOS
+    /// never does, so there a test of this signal fails in such a shell.
+    fn hears_interrupts(&self) -> bool {
+        /// The signal's bit in a set of signals.
+        const INTERRUPT: u64 = 1 << 1;
+        let process = self.process.id().to_string();
+        let arguments = ["-o", "blocked=", "-p", &process];
+        let output = Command::new("ps").args(arguments).output().unwrap();
+        let blocked = String::from_utf8(output.stdout).unwrap();
+        u64::from_str_radix(blocked.trim(), 16).unwrap() & INTERRUPT == 0
     }
 
     /// Sends a signal.
@@ -85,8 +114,8 @@ impl Program {
             assert!(start.elapsed() < PATIENCE, "the program does not end");
             std::thread::sleep(Duration::from_millis(5));
         };
-        let mut rest = String::new();
-        self.log.read_to_string(&mut rest).unwrap();
+        // The log ends with the program.
+        let rest: String = self.log.iter().collect();
         (status, core::mem::take(&mut self.seen) + &rest)
     }
 }
@@ -129,22 +158,25 @@ async fn the_program_serves_and_stops() {
 async fn a_second_signal_ends_the_program_at_once() {
     let directory = fixture::model_directory();
     let path = directory.path().to_str().unwrap();
-    let mut program = Program::start(&[path, "--address=127.0.0.1:0", "--grace=3600"], []);
-    let address = program.address();
     let body = json!({
         "prompt": "x", "max_tokens": fixture::POSITIONS / 3, "ignore_eos": true, "stream": true,
     });
-    let mut reply = client::post(address, "/v1/completions", &body).await;
-    assert!(reply.event().await.unwrap().is_some());
-    program.signal("-INT");
-    // The first signal must have arrived before the second one counts.
-    while !program.seen.contains("stopping") {
-        let read = program.log.read_line(&mut program.seen).unwrap();
-        assert!(read > 0, "{}", program.seen);
+    for signal in ["-TERM", "-INT"] {
+        let mut program = Program::start(&[path, "--address=127.0.0.1:0", "--grace=3600"], []);
+        let address = program.address();
+        if signal == "-INT" && !program.hears_interrupts() {
+            eprintln!("SIGINT is blocked here, so Ctrl-C is not tested");
+            continue;
+        }
+        let mut reply = client::post(address, "/v1/completions", &body).await;
+        assert!(reply.event().await.unwrap().is_some());
+        program.signal(signal);
+        // The first signal must have arrived before the second one counts.
+        program.wait_for("stopping");
+        program.signal(signal);
+        let (status, log) = program.end();
+        assert_eq!(status.code(), Some(1), "{signal}: {log}");
     }
-    program.signal("-INT");
-    let (status, log) = program.end();
-    assert_eq!(status.code(), Some(1), "{log}");
 }
 
 /// A model in the Hugging Face cache is found by its name.

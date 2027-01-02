@@ -3,6 +3,7 @@
 import importlib.util
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -764,6 +765,20 @@ class ReleaseGateTests(unittest.TestCase):
                 self.assertIn("--standards", audit)
                 self.assertNotIn("--inventory-only", audit)
 
+    def test_source_gate_checks_the_standalone_packages_as_ci_does(self):
+        """Building the library does not compile them, so the gate runs each command that CI has for them."""
+
+        if GATES.package_contents.is_packaged_archive(GATES.CRATE):
+            self.skipTest("the archive holds no workflow")
+        workflow = (GATES.CRATE / ".github/workflows/ci.yml").read_text()
+        wanted = set(re.findall(r"cargo ((?:fmt|clippy|test|build) --manifest-path .+)", workflow))
+        self.assertIn("test --manifest-path fuzz/Cargo.toml --locked --lib --tests", wanted)
+        planned = set()
+        for command in GATES.command_plan("source", Path("/tmp/output"), "stable", None, False):
+            text = " ".join(command).replace(f" --target-dir {GATES.CRATE / 'target'}", "")
+            planned.add(text.replace(f"{GATES.CRATE}/", "").removeprefix("cargo +stable "))
+        self.assertEqual(wanted - planned, set())
+
     def test_msrv_alias_is_checked_exactly(self):
         """A rolling stable alias must never silently substitute a newer MSRV."""
 
@@ -772,6 +787,24 @@ class ReleaseGateTests(unittest.TestCase):
         for version in ("rustc 1.93.0", "rustc 1.92.0-nightly", ""):
             with mock.patch.object(GATES.subprocess, "check_output", return_value=version), self.assertRaises(ValueError):
                 GATES.require_msrv("stable")
+
+    def test_an_offline_run_downloads_no_toolchain(self):
+        """rustup fetches a missing compiler by itself, unless this variable forbids it."""
+
+        for arguments, expected in (["--offline"], "0"), ([], None):
+            seen = []
+
+            def compiler_version(*_, **__):
+                seen.append(os.environ.get("RUSTUP_AUTO_INSTALL"))
+                raise subprocess.CalledProcessError(1, "rustc")
+
+            with self.subTest(arguments=arguments), mock.patch.dict(os.environ), \
+                    mock.patch.object(GATES.sys, "argv", ["check_release", "--gate", "msrv", *arguments]), \
+                    mock.patch.object(GATES.subprocess, "check_output", compiler_version):
+                os.environ.pop("RUSTUP_AUTO_INSTALL", None)
+                with self.assertRaises(subprocess.CalledProcessError):
+                    GATES.main()
+                self.assertEqual(seen, [expected])
 
     def test_unknown_group_is_rejected(self):
         """Reject programming errors instead of silently running no gates."""
@@ -1472,6 +1505,10 @@ class ReleaseGateTests(unittest.TestCase):
         self.assertEqual(GATES.validate_package_listing("warning: manifest has no homepage\n  |\n  = note: docs\n" + base), 4)
         for entry in ("models/model/README.md", "target/package.md", "fuzz/README.md", "nested/Cargo.lock", "tests/weights.safetensors", "tests/weights.bpk", "scripts/__pycache__/x.pyc", "scripts/coverage-layout/target/debug/build.rs", "scripts/coverage-layout/Cargo.toml", "scripts/coverage-layout/src/lib.rs", "scripts/.git/config", "/tmp/README.md", "src/../secret.md", "Cargo.lock"):
             with self.subTest(entry=entry), self.assertRaises(ValueError):
+                GATES.validate_package_listing(base + entry + "\n")
+        for entry in ("src/weights.pkl", "tests/fixtures/model.ckpt", "tests/fixtures/model.npz", "examples/model.onnx",
+                      "tests/weights.SAFETENSORS", "examples/a.out", "tests/.env", "tests/fixtures/core"):
+            with self.subTest(entry=entry), self.assertRaisesRegex(ValueError, "unexpected kind of file"):
                 GATES.validate_package_listing(base + entry + "\n")
         with self.assertRaisesRegex(ValueError, "incomplete"):
             GATES.validate_package_listing("Cargo.toml\n")

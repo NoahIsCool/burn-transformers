@@ -20,7 +20,8 @@
 //!   `model.safetensors.index.json` with a perturbed `weight_map` (dropped,
 //!   phantom, moved, duplicated, or unsafe entries; authorized and unauthorized
 //!   index-only aliases) and an exact, wrong, or oddly spelled
-//!   `metadata.total_size`. [`expected_index`] predicts acceptance and the
+//!   `metadata.total_size`. Beside FP8 matrices the total may also count two
+//!   bytes for each element. [`expected_index`] predicts acceptance and the
 //!   manifest totals under logical and physical alias accounting.
 
 use std::{
@@ -139,15 +140,20 @@ struct TensorSpec {
 }
 
 impl TensorSpec {
-    /// Exact byte length from the documented rule, or `None` when it is invalid.
+    /// The running product of the dimensions, or `None` when it is invalid.
     ///
-    /// The element count is the running product of the dimensions; an
-    /// intermediate overflow is rejected even when a later dimension is zero.
-    fn byte_len(&self) -> Option<u64> {
+    /// An intermediate overflow is rejected even when a later dimension is zero.
+    fn elements(&self) -> Option<u64> {
         let mut elements = 1_u64;
         for dimension in &self.shape {
             elements = elements.checked_mul(dimension.value?)?;
         }
+        Some(elements)
+    }
+
+    /// Exact byte length from the documented rule, or `None` when it is invalid.
+    fn byte_len(&self) -> Option<u64> {
+        let elements = self.elements()?;
         let bits = self.dtype.1;
         if bits == 0 {
             return None;
@@ -614,6 +620,33 @@ enum IndexDefect {
     UnsafeShard,
 }
 
+/// What the headers say about one tensor, or about several together.
+#[derive(Debug, Clone, Copy, Default)]
+struct Stored {
+    /// Bytes of data.
+    bytes: u64,
+    /// Numbers that they hold.
+    elements: u64,
+    /// Whether some of these numbers are FP8 codes.
+    fp8: bool,
+}
+
+impl Stored {
+    /// Adds another tensor.
+    fn and(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes + other.bytes,
+            elements: self.elements + other.elements,
+            fp8: self.fp8 || other.fp8,
+        }
+    }
+
+    /// The size in BF16, which an index may declare instead if there are FP8 matrices.
+    fn half_precision_bytes(self) -> Option<u64> {
+        self.fp8.then_some(2 * self.elements)
+    }
+}
+
 /// Writes up to three valid shards and an index with one defect; checks discovery.
 ///
 /// Returns whether discovery accepted the index.
@@ -632,8 +665,8 @@ fn exercise_index(bytes: &mut Bytes<'_>) -> bool {
         IndexDefect::CrossShardAlias,
         IndexDefect::UnsafeShard,
     ]);
-    // Physical tensors: shard file name -> (tensor name -> byte length).
-    let mut shards: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
+    // Physical tensors: shard file name -> (tensor name -> what its header says).
+    let mut shards: BTreeMap<String, BTreeMap<String, Stored>> = BTreeMap::new();
     let mut file_bytes: BTreeMap<String, u64> = BTreeMap::new();
     let mut header_bytes: BTreeMap<String, u64> = BTreeMap::new();
     for shard_index in 0..count {
@@ -669,12 +702,19 @@ fn exercise_index(bytes: &mut Bytes<'_>) -> bool {
         fs::write(directory.path().join(&file_name), &file).expect("write shard");
         file_bytes.insert(file_name.clone(), file.len() as u64);
         header_bytes.insert(file_name.clone(), spec.prefix_value());
-        let lengths = spec
+        let stored = spec
             .tensors
             .iter()
-            .map(|tensor| (tensor.name.clone(), tensor.byte_len().unwrap()))
+            .map(|tensor| {
+                let stored = Stored {
+                    bytes: tensor.byte_len().unwrap(),
+                    elements: tensor.elements().unwrap(),
+                    fp8: tensor.dtype.0 == "F8_E4M3",
+                };
+                (tensor.name.clone(), stored)
+            })
             .collect();
-        shards.insert(file_name, lengths);
+        shards.insert(file_name, stored);
     }
     // The faithful weight map, then one defect.
     let mut weight_map: Vec<(String, String)> = shards
@@ -791,26 +831,25 @@ fn exercise_index(bytes: &mut Bytes<'_>) -> bool {
     discovered.is_ok()
 }
 
-/// Logical or physical byte total the index should declare, if well defined.
+/// Logical or physical contents whose size the index should declare, if well defined.
 fn expected_total(
-    shards: &BTreeMap<String, BTreeMap<String, u64>>,
+    shards: &BTreeMap<String, BTreeMap<String, Stored>>,
     weight_map: &[(String, String)],
     aliases: &[IndexTensorAlias],
     accounting: IndexAliasSizeAccounting,
-) -> u64 {
-    let physical: u64 = shards.values().flat_map(BTreeMap::values).sum();
-    let alias_bytes: u64 = aliases
-        .iter()
-        .filter_map(|alias| {
-            let (_, shard) = weight_map
-                .iter()
-                .find(|(name, _)| *name == alias.storage_key)?;
-            shards.get(shard)?.get(&alias.storage_key).copied()
-        })
-        .sum();
+) -> Stored {
+    let physical = shards.values().flat_map(BTreeMap::values).copied();
+    let aliased = aliases.iter().filter_map(|alias| {
+        let (_, shard) = weight_map
+            .iter()
+            .find(|(name, _)| *name == alias.storage_key)?;
+        shards.get(shard)?.get(&alias.storage_key).copied()
+    });
     match accounting {
-        IndexAliasSizeAccounting::Logical => physical + alias_bytes,
-        _ => physical,
+        IndexAliasSizeAccounting::Logical => {
+            physical.chain(aliased).fold(Stored::default(), Stored::and)
+        }
+        _ => physical.fold(Stored::default(), Stored::and),
     }
 }
 
@@ -819,11 +858,16 @@ fn expected_total(
 /// Returns the JSON text (absent when `None`) and the value discovery reads
 /// from it: `Ok(None)` for absent or `null`, `Ok(Some)` for an accepted
 /// integer, and `Err` for a lexeme that must be rejected.
-fn total_size(bytes: &mut Bytes<'_>, total: u64) -> (Option<String>, Result<Option<u64>, ()>) {
+fn total_size(bytes: &mut Bytes<'_>, stored: Stored) -> (Option<String>, Result<Option<u64>, ()>) {
+    let total = stored.bytes;
     match bytes.below(10) {
         0 => (None, Ok(None)),
         1 => (Some("null".into()), Ok(None)),
-        2 | 3 => (Some(total.to_string()), Ok(Some(total))),
+        2 => (Some(total.to_string()), Ok(Some(total))),
+        3 => {
+            let declared = stored.half_precision_bytes().unwrap_or(total);
+            (Some(declared.to_string()), Ok(Some(declared)))
+        }
         4 => (Some(format!("{total}.000")), Ok(Some(total))),
         5 => (Some((total + 1).to_string()), Ok(Some(total + 1))),
         6 => (Some(format!("{total}.5")), Err(())),
@@ -835,8 +879,8 @@ fn total_size(bytes: &mut Bytes<'_>, total: u64) -> (Option<String>, Result<Opti
 
 /// The physical shards written for an index problem.
 struct Shards<'a> {
-    /// Shard file name to its tensors' byte lengths.
-    tensors: &'a BTreeMap<String, BTreeMap<String, u64>>,
+    /// Shard file name to its tensors.
+    tensors: &'a BTreeMap<String, BTreeMap<String, Stored>>,
     /// Shard file name to its JSON header length.
     header_bytes: &'a BTreeMap<String, u64>,
 }
@@ -864,6 +908,7 @@ struct ExpectedIndex {
 /// physical tensor of its shard or an authorized alias whose storage owner is
 /// indexed to, and present in, the same shard; the declared total must equal
 /// the physical bytes plus, under logical accounting, each alias owner's bytes.
+/// If a tensor holds FP8 codes, two bytes for each of the same elements are as good.
 fn expected_index(
     shards: &Shards<'_>,
     weight_map: &[(String, String)],
@@ -884,7 +929,7 @@ fn expected_index(
     if referenced.len() > limits.max_shards || map.len() > limits.max_tensors {
         return None;
     }
-    let mut tensors: BTreeMap<&str, (&str, u64)> = BTreeMap::new();
+    let mut tensors: BTreeMap<&str, (&str, Stored)> = BTreeMap::new();
     for &shard in &referenced {
         let physical = shards.tensors.get(shard)?;
         if physical.len() > limits.max_tensors
@@ -892,45 +937,48 @@ fn expected_index(
         {
             return None;
         }
-        for (name, &length) in physical {
+        for (name, &stored) in physical {
             if tensors.contains_key(name.as_str()) || map.get(name.as_str()) != Some(&shard) {
                 return None;
             }
-            tensors.insert(name, (shard, length));
+            tensors.insert(name, (shard, stored));
         }
     }
     let authorized: BTreeMap<&str, &str> = aliases
         .iter()
         .map(|alias| (alias.alias.as_str(), alias.storage_key.as_str()))
         .collect();
-    let mut alias_bytes = 0;
+    let mut aliased = Stored::default();
     let mut resolved = 0;
     for (&name, &shard) in &map {
         if tensors.contains_key(name) {
             continue;
         }
         let owner = authorized.get(name)?;
-        let (owner_shard, length) = tensors.get(owner)?;
+        let (owner_shard, stored) = tensors.get(owner)?;
         if map.get(owner) != Some(&shard) || *owner_shard != shard {
             return None;
         }
-        alias_bytes += length;
+        aliased = aliased.and(*stored);
         resolved += 1;
     }
-    let tensor_bytes: u64 = tensors.values().map(|(_, length)| length).sum();
-    let indexed_tensor_bytes = match accounting {
-        IndexAliasSizeAccounting::Logical => tensor_bytes + alias_bytes,
-        _ => tensor_bytes,
+    let physical =
+        (tensors.values().map(|(_, stored)| *stored)).fold(Stored::default(), Stored::and);
+    let indexed = match accounting {
+        IndexAliasSizeAccounting::Logical => physical.and(aliased),
+        _ => physical,
     };
-    if declared.is_some_and(|declared| declared != indexed_tensor_bytes) {
+    let describes =
+        |declared| declared == indexed.bytes || Some(declared) == indexed.half_precision_bytes();
+    if !declared.is_none_or(describes) {
         return None;
     }
     Some(ExpectedIndex {
         shards: referenced.into_iter().map(str::to_owned).collect(),
         tensors: tensors.keys().map(|name| (*name).to_owned()).collect(),
         aliases: resolved,
-        tensor_bytes,
-        indexed_tensor_bytes,
+        tensor_bytes: physical.bytes,
+        indexed_tensor_bytes: indexed.bytes,
     })
 }
 

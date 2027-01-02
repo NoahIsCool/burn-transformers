@@ -167,6 +167,18 @@ fn committed_seeds_pass() {
     exercise(&[255; 128]);
 }
 
+/// Beside an FP8 matrix, a total of two bytes for each element is accepted.
+///
+/// A campaign found this input when the harness did not know that rule of the library yet.
+/// Its index declares one byte too many, which happens to be that other total.
+#[test]
+fn a_total_in_half_precision_is_accepted_beside_fp8_matrices() {
+    assert!(exercise(&[
+        200, 33, 43, 143, 42, 52, 190, 248, 244, 29, 201, 0, 90, 87, 105, 221, 1, 17, 0, 0, 255,
+        255, 43, 143, 42, 49, 43, 143, 48, 40, 0, 0, 0, 255, 255, 43, 62, 178, 189, 85,
+    ]));
+}
+
 /// Pseudo-random inputs cover single files and indexes, accepted and rejected.
 #[test]
 fn pseudo_random_inputs_agree_with_the_oracle() {

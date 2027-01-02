@@ -35,7 +35,7 @@
 //!
 //! # Chat templates
 //!
-//! With the `chat-templates` feature, [`LocalTokenizer::render_chat`] renders a
+//! With the `chat-templates` feature, `LocalTokenizer::render_chat` renders a
 //! checkpoint's Jinja chat template the way Hugging Face's
 //! `apply_chat_template` does: the same whitespace rules, lenient undefined
 //! variables, Python `str`/`dict` methods and value printing, a `json.dumps`
