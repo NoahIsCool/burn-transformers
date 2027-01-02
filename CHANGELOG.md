@@ -660,6 +660,15 @@ code written against unreleased sources.
 
 ### Fixed
 
+- Sampling with `top_p` below 1 on GPUs drew from the wrong tokens, without an
+  error. With one text, usually only the most likely token was left, so the
+  output was greedy. In a batch, every text after the first lost all its tokens
+  and got token 0 with a log probability of NaN. The filter used `scatter_nd`,
+  which in Burn 0.21 reads other elements than it should on GPUs when its input
+  has several batch axes
+  ([docs/upstream/24](docs/upstream/24-cubecl-scatter-nd-batch-axes.md)).
+  Measured on Metal; CUDA and ROCm run the same kernel. Greedy decoding, top-k or
+  min-p alone, and everything on the CPU were right.
 - Cached passes of Qwen3.5 refuse a model whose attention blocks were given
   rotary settings of their own in `layer_rope`. They silently used `rope` for
   every block, so generated text did not follow the forward pass.
