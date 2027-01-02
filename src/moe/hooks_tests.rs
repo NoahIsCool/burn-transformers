@@ -401,7 +401,7 @@ fn a_pass_does_only_the_work_that_was_asked_for() {
     assert_eq!(hooks.get(&neurons).unwrap().dims(), [2, 2, 2, 7]);
 }
 
-/// Half-precision layers keep every bit too, whichever way they round.
+/// Half-precision layers keep every bit too, whichever way they round, and count experts in F32.
 #[test]
 fn captures_keep_every_bit_in_half_precision() {
     for precision in [
@@ -427,6 +427,12 @@ fn captures_keep_every_bit_in_half_precision() {
             // `capture` compares every bit of the output with a pass without hooks.
             let values = capture(&moe, None, &input, None, &oracle);
             assert_eq!(values.outputs.extent(2), 3);
+
+            // F16 has no number for expert 2049, and BF16 none for expert 257.
+            let mut hooks = Hooks::new();
+            let ids = hooks.capture(LAYER.expert_ids());
+            run(&moe, None, &input, None, &mut hooks).unwrap();
+            assert_eq!(hooks.get(&ids).unwrap().dtype(), DType::F32);
         }
     }
 }
@@ -533,6 +539,61 @@ fn padding_takes_no_edit() {
             assert_eq!(kept, !valid, "row {row}, token {token}");
             let hidden = seen.at(&[row, token]).iter().all(|&x| x == 0.0);
             assert_eq!(hidden, !valid, "row {row}, token {token}");
+        }
+    }
+}
+
+/// A mask alone hides the experts of padding from captures, and changes no bit of any result.
+#[test]
+fn a_mask_hides_padding_only_from_captures_of_experts() {
+    let mut config = SparseMoeConfig::new(6, 7, 5, 2);
+    config.shared_experts = 1;
+    let moe = sparse(&config, 47);
+    let input = states::<TestBackend>([2, 4, 6]);
+    let valid = [
+        vec![false, true, true, true],
+        vec![true, true, false, false],
+    ];
+    let mask = mask_from_rows(&valid);
+    let plain = moe.forward(input.clone()).unwrap();
+    let points = moe.activation_points(LAYER);
+    let mut hooks = Hooks::new();
+    let captures = points
+        .iter()
+        .map(|point| hooks.capture_dynamic(point.clone()))
+        .collect::<Vec<_>>();
+    let output = hooks.run(points, |hooks| {
+        moe.forward_with_hooks(input, Some(&mask), LAYER, hooks)
+    });
+    let output = output.unwrap();
+    for (seen, plain) in [
+        (output.hidden_state, plain.hidden_state),
+        (output.router_logits, plain.router_logits),
+        (output.selected_weights, plain.selected_weights),
+    ] {
+        assert_eq!(seen.into_data(), plain.into_data());
+    }
+    let experts = [output.selected_experts, plain.selected_experts];
+    let [seen, plain_experts] = experts.map(Tensor::into_data);
+    assert_eq!(seen, plain_experts);
+    assert_eq!(output.expert_token_counts, plain.expert_token_counts);
+
+    let hidden = [
+        LAYER.expert_ids().info(),
+        LAYER.expert_neurons().info(),
+        LAYER.expert_outputs().info(),
+    ];
+    for capture in captures {
+        let seen = hooks.get_dynamic(&capture).unwrap();
+        let values = if capture.point().rank() == 3 {
+            Host::read(seen.into_tensor::<3>().unwrap())
+        } else {
+            Host::read(seen.into_tensor::<4>().unwrap())
+        };
+        for (row, column) in [(0, 0), (1, 2), (1, 3)] {
+            let zero = values.at(&[row, column]).iter().all(|&x| x == 0.0);
+            let point = capture.point();
+            assert_eq!(zero, hidden.contains(point), "{}, row {row}", point.name);
         }
     }
 }

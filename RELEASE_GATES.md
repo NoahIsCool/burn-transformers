@@ -85,9 +85,11 @@ envelope derivation tests are skipped without NumPy, which CI installs.
 **Tiny reference goldens** run inside `cargo test`:
 `tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`,
 `tiny_goldens_gpt_oss`, `tiny_goldens_deepseek` (one DeepSeek-V2 and five
-DeepSeek-V3 cases), and `tiny_goldens_fp8` (DeepSeek-V3, Qwen3, and Qwen3-MoE
-stored in FP8), each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32
-tolerance of `1e-5`. For `deepseek-v3-pruned` the generator gives the experts of
+DeepSeek-V3 cases), `deepseek_activations` (every activation of three of these
+DeepSeek checkpoints, in cached calls and in one complete pass, with edits of
+every kind), and `tiny_goldens_fp8` (DeepSeek-V3, Qwen3, and Qwen3-MoE stored in
+FP8), each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32 tolerance of
+`1e-5`. For `deepseek-v3-pruned` the generator gives the experts of
 pruned groups the score of DeepSeek's own code, minus infinity instead of zero,
 and records that in the golden. The FP8 cases have further references for the
 decoded weights rounded to BF16 and to F16 and, for Qwen3-MoE, packed to Q8 and
@@ -97,11 +99,11 @@ parity" below):
 
 ```sh
 cargo test --locked --features metal --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test tiny_goldens_fp8 \
-  -- --ignored --nocapture --test-threads 1
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test deepseek_activations \
+  --test tiny_goldens_fp8 -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cuda --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test tiny_goldens_fp8 \
-  -- --ignored --nocapture --test-threads 1
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test deepseek_activations \
+  --test tiny_goldens_fp8 -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cpu --test tiny_goldens_llama --test tiny_goldens_gemma \
   --test tiny_goldens_gpt_oss cpu:: -- --ignored --nocapture --test-threads 1
 ```
@@ -131,6 +133,7 @@ those exact package versions:
 
 ```sh
 python3 -I scripts/generate_tiny_goldens.py --output tests/fixtures/tiny_goldens [--case NAME ...]
+python3 -I scripts/generate_deepseek_activations.py [--check]
 ```
 
 **Published FP8 checkpoints.** No published FP8 weights have been run. Without
@@ -427,7 +430,9 @@ relative to its own root-mean-square value, may be `1e-5` in F32. In half
 precision, or where the device multiplies matrices in TF32, it may be three
 times what the stateless pass changes there when its embedding moves by one unit
 in the last place. The test's documentation lists the differences of SmolLM-135M
-and Qwen3.5-0.8B on Flex and Metal.
+and Qwen3.5-0.8B on Flex and Metal. The first three layers of DeepSeek-V2-Lite (one
+dense, two sparse) also pass on Flex on x86-64: the largest differences are `5.4e-7`
+in F32, `6.4e-3` in BF16, and `6.1e-3` in F16.
 
 The points inside recurrent mixers and experts have gates without a bundle as well.
 They are ignored unit tests, because they need the crate's F64 evaluation of the

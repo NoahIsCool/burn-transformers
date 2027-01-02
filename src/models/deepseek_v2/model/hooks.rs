@@ -56,7 +56,8 @@ use crate::{
     models::{
         llama::model::graph::decoder_components,
         shared::{
-            DeferredChecks, check_nonempty_mask, ensure_same_device, padding::padding_validity,
+            DeferredChecks, check_nonempty_mask, ensure_same_device,
+            padding::{padding_validity, run_padded},
             patterns::reject_nested_attentions,
         },
     },
@@ -154,7 +155,9 @@ impl<B: Backend> StagedModel<B> for DeepseekV2ForCausalLm<B> {
         input: CausalLmInput<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![self.model.embedding_point()], |hooks| {
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let (points, mask) = (vec![self.model.embedding_point()], input.token_mask.clone());
+        run_padded(points, mask, &device, hooks, |hooks| {
             let (positions, _) = self.model.validate_public_input(&input)?;
             let context = ExecutionContext::new(positions, input.token_mask.clone())?;
             let hidden = hooks.apply(
@@ -177,7 +180,11 @@ impl<B: Backend> StagedModel<B> for DeepseekV2ForCausalLm<B> {
             .clone()
             .flat_map(|index| self.model.layers[index].activation_points(Layer::decoder(index)))
             .collect();
-        hooks.run(points, |hooks| self.model.run_layers(state, range, hooks))
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.model.run_layers(state, range, hooks)
+        })
     }
 
     /// Applies the final RMS norm once and emits its divisor and its result.
@@ -186,7 +193,10 @@ impl<B: Backend> StagedModel<B> for DeepseekV2ForCausalLm<B> {
         state: HiddenState<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(self.model.final_points().to_vec(), |hooks| {
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let points = self.model.final_points().to_vec();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
             let mut state = state;
             self.model.check_staged_hidden(&state)?;
             if state.normalized {

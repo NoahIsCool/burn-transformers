@@ -177,12 +177,21 @@ fn points_that_a_pass_leaves_out_keep_their_shape() {
 }
 
 /// Every activation is what the module documentation says, for every layout of the values.
+///
+/// The captures read what an edit of the queries, keys, and values leaves, and the scores,
+/// contexts, and outputs have to follow from it.
 #[test]
 fn activations_follow_the_equations() {
-    for key_value_heads in LAYOUTS {
+    let cases = LAYOUTS.map(|heads| [(heads, false), (heads, true)]);
+    for (key_value_heads, is_edited) in cases.into_iter().flatten() {
         let layer = layer(key_value_heads, AttentionPrecisionMode::EagerFp32Softmax);
         let points = points();
         let mut hooks = Hooks::new();
+        if is_edited {
+            hooks.edit(points.query(), |query| query * 0.5 + 0.3);
+            hooks.edit(points.key(), |key| key * -0.4 + 0.2);
+            hooks.edit(points.value(), |value| value * 1.5 - 0.1);
+        }
         let captures = [
             points.query(),
             points.key(),

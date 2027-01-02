@@ -9,12 +9,12 @@ use burn::{
     backend::{Flex, flex::FlexTensor},
     module::{Module, Param, ParamId},
     nn::{LinearConfig, LinearLayout},
-    tensor::{DType, Tensor, TensorData},
+    tensor::{DType, Tensor, TensorData, backend::Backend},
 };
 use proptest::prelude::*;
 
-use super::{prefers_contiguous_matrices, transpose_bytes};
-use crate::checkpoint::install_float_parameter;
+use super::{drawn_shape, prefers_contiguous_matrices, transpose_bytes};
+use crate::{checkpoint::install_float_parameter, operations::init_linear};
 
 /// Returns the Flex storage behind a float tensor, for stride inspection.
 fn primitive(tensor: Tensor<Flex, 2>) -> FlexTensor {
@@ -231,6 +231,43 @@ fn rejected_install_never_initializes_or_probes_into_the_parameter() {
     let error = install_float_parameter(&mut projection.weight, checkpoint(4, 3)).unwrap_err();
     assert!(error.to_string().contains("shape"));
     assert!(!projection.weight.is_initialized());
+}
+
+/// A lazy matrix tells the shape that it will have, in both layouts, and stays lazy.
+#[test]
+fn a_lazy_matrix_tells_its_shape_undrawn() {
+    /// Compares the shapes before and after `weight` is drawn.
+    fn assert_told<B: Backend>(weight: &Param<Tensor<B, 2>>) {
+        assert_eq!(drawn_shape(weight), [4, 3]);
+        assert!(!weight.is_initialized());
+        assert_eq!(weight.val().dims(), [4, 3]);
+        assert_eq!(drawn_shape(weight), [4, 3]);
+    }
+    for layout in [LinearLayout::Row, LinearLayout::Col] {
+        let config = LinearConfig::new(4, 3).with_layout(layout);
+        assert_told(&config.init::<Flex>(&Default::default()).weight);
+        assert_told(&init_linear::<Flex>(&config, &Default::default()).weight);
+        #[cfg(feature = "autodiff")]
+        assert_told(
+            &init_linear::<burn::backend::Autodiff<Flex>>(&config, &Default::default()).weight,
+        );
+    }
+}
+
+/// A mapper that keeps neither order of the axes leaves only drawing the matrix.
+#[test]
+fn a_shape_specific_mapper_makes_the_matrix_tell_by_drawing() {
+    let device = Default::default();
+    let parameter = Param::uninitialized(
+        ParamId::new(),
+        |device, _| Tensor::<Flex, 2>::zeros([3, 4], device),
+        device,
+        false,
+        [2, 6].into(),
+    )
+    .load_mapper(|tensor| tensor.reshape([3, 4]));
+    assert_eq!(drawn_shape(&parameter), [3, 4]);
+    assert!(parameter.is_initialized());
 }
 
 /// Reinstalling into an initialized column-layout weight replaces it contiguously.

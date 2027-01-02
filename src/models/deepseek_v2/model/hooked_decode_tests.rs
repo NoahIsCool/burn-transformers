@@ -9,23 +9,29 @@
 
 use proptest::{prelude::*, sample::Index};
 
-use super::super::tests_support::Design;
+use super::super::{moe::auxiliary_loss, tests_support::Design};
 use super::*;
 use crate::{
+    adapter::test_support::packed_matrices,
     architecture::HookedModel,
     extension::ExtendedModel,
     intervention::{Layer, SequencePlan, Stack, random_actions::random_actions},
     models::{
         llama::model::test_support::{B, VOCABULARY, assert_close, host, input, ints, mask},
         shared::{
-            extension_conformance::{Detour, assert_components_conform},
+            extension_conformance::{
+                Detour, assert_components_conform, assert_layers_with_memory_conform,
+            },
             hook_conformance::{
                 HookCase, assert_abandoned_passes_leave_the_cache,
                 assert_cached_attentions_conform, assert_cached_hooks_conform,
+                assert_calls_without_a_token_conform, assert_every_split_conforms,
                 assert_explicit_positions_conform, assert_generation_hooks_conform,
                 assert_half_precision_hooks_conform, assert_mixing_edits_conform,
-                assert_padding_links_conform, assert_random_actions_conform,
+                assert_padding_captures_conform, assert_padding_links_conform,
+                assert_random_actions_conform, assert_rearranged_caches_conform,
                 assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
         },
     },
@@ -45,6 +51,17 @@ fn state_for<M: HookedCausalLanguageModel<B>>(
         .new_decode_state_for(config, &Default::default())
         .unwrap()
 }
+
+/// How random sessions drive the decode states.
+///
+/// A session proposes tokens in the shared tensors alone, which would leave out the keys and
+/// values of expanded layers. The `expanded` module tests proposals.
+const STATES: SessionStates<Model> = SessionStates {
+    allocate: |model, config, _| model.new_decode_state_for(config, &Default::default()),
+    tensors: |state| &mut state.tensors,
+    proposes: false,
+    proposals_extend: false,
+};
 
 // The shared contract.
 
@@ -103,8 +120,11 @@ fn padded_chunks_and_finished_rows_conform() {
             Some(10),
         ],
     ];
+    // Calls of several tokens attend one query at a time, as those of a long prompt do in chunks.
+    let one_query = AttentionExecutionPolicy::query_chunked(1, 1 << 20);
     for design in Design::ALL {
         let model = design.model(32);
+        let model = model.with_attention_execution_policy(one_query).unwrap();
         for case in [
             HookCase::new(&rows, 5).chunked(2),
             // A second turn: several columns at once after the prompt, over rows of unequal length.
@@ -116,6 +136,33 @@ fn padded_chunks_and_finished_rows_conform() {
             );
             assert_cached_attentions_conform(&model, &case);
         }
+    }
+}
+
+/// An edit inside attention acts on all later passes, however the text is split.
+#[test]
+fn every_split_conforms() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    for design in Design::ALL {
+        assert_every_split_conforms(&design.model(36), &rows);
+    }
+}
+
+/// Packed matrices go through the same points, kernels, and expansions.
+#[test]
+fn packed_models_conform() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), Some(11), Some(4)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    for design in Design::ALL {
+        let model = packed_matrices(&design.model(37));
+        let uncompared = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 3));
+        assert!(uncompared.is_empty(), "{design:?}");
+        assert_every_split_conforms(&model, &rows.map(|row| &row[..4]));
     }
 }
 
@@ -150,6 +197,34 @@ fn attentions_of_calls_without_a_token_conform() {
     }
 }
 
+/// The other outputs of such calls have the usual shapes and dtypes too.
+#[test]
+fn outputs_of_calls_without_a_token_conform() {
+    for design in Design::ALL {
+        assert_calls_without_a_token_conform(&design.model(59));
+    }
+}
+
+/// Hooks see the text that is left after rows moved or lost tokens, and nothing of the rest.
+#[test]
+fn rearranged_caches_conform() {
+    for design in Design::ALL {
+        assert_rearranged_caches_conform(&design.model(57), [4, 1, 0]);
+    }
+}
+
+/// Layers may keep a cache of their own, whose rows follow those of the model's.
+#[test]
+fn layers_with_memory_conform() {
+    let rows = [
+        [None, Some(12), Some(5), Some(30), Some(9), Some(21)].to_vec(),
+        [Some(17), None, Some(25), Some(11), Some(4), None].to_vec(),
+    ];
+    for design in Design::ALL {
+        assert_layers_with_memory_conform(&design.model(61), &rows, 4, [4, 1, 0]);
+    }
+}
+
 /// Attention captures of nothing but padding are zeros of the usual shape.
 #[test]
 fn attention_to_padding_conforms() {
@@ -158,21 +233,28 @@ fn attention_to_padding_conforms() {
     }
 }
 
+/// Captures of padding have their usual shape, whatever else the same passes compute.
+#[test]
+fn captures_of_padding_conform_beside_every_point() {
+    for design in Design::ALL {
+        assert_padding_captures_conform(&design.model(39));
+    }
+}
+
 /// F16 and BF16 models keep their dtype and give the stateless results up to rounding.
 ///
-/// Every pass holds two columns, because one alone takes other products. Decoding multiplies
-/// latents in another order, whose rounding `mla` bounds, and Flex rounds an F16 product with a
-/// single row after every term on x86-64. Of the eight units that the check allows, these
-/// models need four there.
+/// The last passes hold one token, whose latents are multiplied in another order.
 #[test]
 fn half_precision_hooks_conform() {
     let rows: [&[Option<i64>]; 2] = [
         &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
         &[Some(12), Some(5), Some(30), Some(9), Some(21), None],
     ];
+    let case = HookCase::new(&rows, 4).chunked(3);
     for design in Design::ALL {
-        let case = HookCase::new(&rows, 4).chunked(2).stepped(2);
-        assert_half_precision_hooks_conform(&design.model(39), &case);
+        for seed in [39, 7, 101] {
+            assert_half_precision_hooks_conform(&design.model(seed), &case);
+        }
     }
 }
 
@@ -208,6 +290,16 @@ proptest! {
         failing in any::<Index>(),
     ) {
         assert_abandoned_passes_leave_the_cache(&design.model(51), &case, failing);
+    }
+
+    /// Every row goes on from its own tokens and their edits, however the rows moved and
+    /// ended before, in expanded layers too.
+    #[test]
+    fn sessions_conform(
+        design in prop::sample::select(Design::ALL.to_vec()),
+        session in random_sessions(VOCABULARY),
+    ) {
+        assert_session_conforms(&design.model(65), &session, &STATES);
     }
 }
 
@@ -352,15 +444,66 @@ fn a_replaced_attention_stores_zeros() {
     assert!(stored(1).iter().all(|&number| number == 0.0));
 }
 
+/// Requests the scores of every router and the loss over them.
+fn with_routers() -> ForwardOptions {
+    ForwardOptions {
+        router_logits: true,
+        auxiliary_losses: true,
+        ..ForwardOptions::default()
+    }
+}
+
+/// A call returns the edited scores of its routers, and the loss over them and their choices.
+///
+/// `moe` compares the loss itself with the official equations.
+#[test]
+fn routers_of_hooked_passes_conform() {
+    let tokens = [[0, 3, 17, 8], [12, 5, 30, 9]];
+    let valid = || mask([[false, true, true, true], [true; 4]]);
+    for design in Design::ALL {
+        let model = design.model(58);
+        let points = Layer::decoder(1);
+        let mut state = state_for(&model, 2, 4);
+        for is_cached in [false, true] {
+            let mut hooks = Hooks::new();
+            hooks.edit(points.router_logits().token(2), |scores| scores * -1.0);
+            let scores = hooks.capture(points.router_logits());
+            let experts = hooks.capture(points.expert_ids());
+            let (text, options) = (input(ints(tokens), Some(valid()), None), with_routers());
+            let output = if is_cached {
+                model.prefill_with_hooks(text, &mut state, &options, &mut hooks)
+            } else {
+                model.forward_with_hooks(text, &options, &mut hooks)
+            };
+            let [router] = <[_; 1]>::try_from(output.unwrap().routers).unwrap();
+            let context = format!("{design:?}, cached: {is_cached}");
+            let [scores, experts] = [&scores, &experts].map(|capture| hooks.get(capture).unwrap());
+            // Row 0 has no token in column 0.
+            let padding = scores.dims()[2];
+            assert_eq!(
+                host(router.logits.unwrap())[padding..],
+                host(scores.clone())[padding..],
+                "{context}"
+            );
+            let (config, valid) = (design.config(), valid());
+            let expected = auxiliary_loss(
+                scores,
+                experts.int(),
+                Some(&valid),
+                design.scoring(),
+                config.seq_aux,
+            );
+            let loss = router.load_balancing_loss.unwrap() / config.aux_loss_alpha;
+            assert_close(loss, expected.unwrap(), 1e-6, &context);
+        }
+    }
+}
+
 /// A replaced network reports no router scores, but keeps its place among the others.
 #[test]
 fn replaced_experts_keep_their_place_in_the_diagnostics() {
     let model = Design::V3.model(56);
-    let options = ForwardOptions {
-        router_logits: true,
-        auxiliary_losses: true,
-        ..ForwardOptions::default()
-    };
+    let options = with_routers();
     let text = || input(ints([[3, 17, 8]]), None, None);
     let routers = model.forward(text(), &options).unwrap().routers;
     assert_eq!(routers.len(), 1);

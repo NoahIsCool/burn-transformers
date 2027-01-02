@@ -40,9 +40,10 @@ use crate::{
                 assert_cached_attentions_conform, assert_cached_hooks_conform,
                 assert_every_split_conforms, assert_generation_hooks_conform,
                 assert_half_precision_hooks_conform, assert_mixing_edits_conform,
-                assert_padding_links_conform, assert_proposals_conform,
-                assert_random_actions_conform, assert_refused_calls_conform,
-                assert_unread_positions_conform, assert_unrequested_matrices_stay_fused,
+                assert_padding_captures_conform, assert_padding_links_conform,
+                assert_proposals_conform, assert_random_actions_conform,
+                assert_refused_calls_conform, assert_unread_positions_conform,
+                assert_unrequested_matrices_stay_fused,
                 official::OfficialRuns,
                 random_runs,
                 sessions::{SessionStates, assert_session_conforms, random_sessions},
@@ -152,6 +153,7 @@ const STATES: SessionStates<Model> = SessionStates {
         NemotronHDecodeState::new_with_staging(model, config, rows, proposals, &Default::default())
     },
     tensors: |state| &mut state.tensors,
+    proposes: true,
     proposals_extend: true,
 };
 
@@ -289,6 +291,14 @@ fn cached_attentions_conform() {
 fn attention_to_padding_conforms() {
     for schedule in Schedule::ATTENDING {
         assert_padding_links_conform(&schedule.model(39));
+    }
+}
+
+/// Captures of padding have their usual shape, whatever else the same passes compute.
+#[test]
+fn captures_of_padding_conform_beside_every_point() {
+    for schedule in Schedule::ALL {
+        assert_padding_captures_conform(&schedule.model(39));
     }
 }
 

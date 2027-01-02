@@ -96,6 +96,10 @@
 //! [`output`](Layer::output) see the layer's. An activation inside a replaced
 //! computation no longer exists, so it also leaves the catalog.
 //!
+//! The [hidden states](crate::ForwardOptions::hidden_states) that a call returns are those
+//! that the model goes on with. After a place with inserted layers, that is the output of the
+//! last one.
+//!
 //! # Which models take layers
 //!
 //! Every model of this crate that implements [`HookedModel`] does. A model of your own

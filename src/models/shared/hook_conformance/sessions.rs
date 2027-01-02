@@ -46,6 +46,8 @@ pub(crate) struct SessionStates<M: HookedCausalLanguageModel<TestBackend>> {
     pub(crate) allocate: fn(&M, CacheConfig, usize) -> Result<M::State>,
     /// Borrows the tensors of a state, which hold its transaction.
     pub(crate) tensors: fn(&mut M::State) -> &mut TensorDecodeState<TestBackend>,
+    /// Whether the states can hold proposals. Without them a session marks nothing.
+    pub(crate) proposes: bool,
     /// Whether a row needs a token in the cache before it can propose several at once.
     pub(crate) proposals_extend: bool,
 }
@@ -327,7 +329,7 @@ impl<M: HookedCausalLanguageModel<TestBackend>> Player<'_, M> {
             Event::Abandoned(pass, point) => self.pass(context, pass, Some(point)),
             Event::Mark => {
                 let empty = self.expected.kept.iter().any(Vec::is_empty);
-                if !(self.states.proposals_extend && empty) {
+                if self.states.proposes && !(self.states.proposals_extend && empty) {
                     self.mark = Some(self.tensors().begin_transaction().unwrap());
                     self.expected.proposed = Some(vec![Vec::new(); self.expected.kept.len()]);
                 }

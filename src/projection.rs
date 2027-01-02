@@ -72,7 +72,7 @@ use burn::{
     },
 };
 
-use crate::{Error, Result, operations};
+use crate::{Error, Result, checkpoint, operations};
 use rows::InputRows;
 
 pub use low_rank::{LowRank, LowRankRecord, LowRankRecordItem};
@@ -253,11 +253,12 @@ impl<'a, B: Backend> From<&'a Linear<B>> for ProjectionRef<'a, B> {
 impl<'a, B: Backend> ProjectionRef<'a, B> {
     /// Returns the input and the output width.
     ///
-    /// Initializes a weight that is still lazy, because the shape that Burn knows
-    /// before that is the one of the record, `[output, input]` for the column layout.
+    /// A weight that is still lazy stays so. Burn knows it by the shape of the record, which is
+    /// `[output, input]` for the column layout. An exception is a weight with a load mapper of
+    /// its own that does more than swap the axes: only drawing it tells its shape.
     #[must_use]
     pub fn widths(&self) -> [usize; 2] {
-        self.weight.shape().dims()
+        checkpoint::drawn_shape(self.weight)
     }
 
     /// Returns the bias `[output]` that is added to every product.

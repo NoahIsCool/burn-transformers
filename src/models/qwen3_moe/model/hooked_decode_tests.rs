@@ -11,20 +11,27 @@ use super::super::test_support::{Schedule, VOCABULARY, tiny_model};
 use super::*;
 use crate::{
     architecture::HookedModel,
-    extension::ExtendedModel,
+    extension::{AttentionLayer, ExtendedModel},
     intervention::{Layer, SequencePlan, Stack, random_actions::random_actions},
     models::{
         llama::model::test_support::{B, assert_close, host, input, ints, mask, max_gap},
         qwen3_moe::qwen3_moe_load_balancing_loss,
         shared::{
-            extension_conformance::{Detour, assert_components_conform},
+            extension_conformance::{
+                Detour, assert_components_conform, assert_copied_attentions_conform,
+                assert_layers_with_memory_conform,
+            },
             hook_conformance::{
                 HookCase, assert_abandoned_passes_leave_the_cache,
                 assert_cached_attentions_conform, assert_cached_hooks_conform,
+                assert_calls_without_a_token_conform, assert_every_split_conforms,
                 assert_explicit_positions_conform, assert_generation_hooks_conform,
                 assert_half_precision_hooks_conform, assert_mixing_edits_conform,
-                assert_padding_links_conform, assert_random_actions_conform,
-                assert_refused_calls_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                assert_padding_captures_conform, assert_padding_links_conform,
+                assert_policies_conform, assert_random_actions_conform,
+                assert_rearranged_caches_conform, assert_refused_calls_conform,
+                assert_stages_conform, assert_unrequested_matrices_stay_fused, random_cases,
+                sessions::{SessionStates, assert_session_conforms, random_sessions},
             },
         },
     },
@@ -44,6 +51,14 @@ fn state_for<M: HookedCausalLanguageModel<B>>(
         .new_decode_state_for(config, &Default::default())
         .unwrap()
 }
+
+/// How random sessions drive the decode states, which hold no proposals.
+const STATES: SessionStates<Model> = SessionStates {
+    allocate: |model, config, _| model.new_decode_state_for(config, &Default::default()),
+    tensors: |state| &mut state.tensors,
+    proposes: false,
+    proposals_extend: false,
+};
 
 // The shared contract.
 
@@ -149,6 +164,14 @@ fn attentions_of_calls_without_a_token_conform() {
     }
 }
 
+/// The other outputs of such calls have the usual shapes and dtypes too.
+#[test]
+fn outputs_of_calls_without_a_token_conform() {
+    for schedule in Schedule::ALL {
+        assert_calls_without_a_token_conform(&tiny_model(schedule, 59));
+    }
+}
+
 /// Attention captures of nothing but padding are zeros of the usual shape.
 #[test]
 fn attention_to_padding_conforms() {
@@ -157,19 +180,29 @@ fn attention_to_padding_conforms() {
     }
 }
 
+/// Captures of padding have their usual shape, whatever else the same passes compute.
+#[test]
+fn captures_of_padding_conform_beside_every_point() {
+    for schedule in Schedule::ALL {
+        assert_padding_captures_conform(&tiny_model(schedule, 39));
+    }
+}
+
 /// F16 and BF16 models keep their dtype and give the stateless results up to rounding.
 ///
-/// Of the eight units that the check allows, these models need three on x86-64.
+/// On x86-64, rounding moves numbers of the first sparse model by ten units, and makes passes of
+/// the second one choose another expert.
 #[test]
 fn half_precision_hooks_conform() {
     let rows: [&[Option<i64>]; 2] = [
         &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
         &[Some(12), Some(5), Some(30), Some(9), Some(21), None],
     ];
+    let case = HookCase::new(&rows, 4).chunked(3);
     for schedule in Schedule::ALL {
-        let model = tiny_model(schedule, 24);
-        let case = HookCase::new(&rows, 4).chunked(3);
-        assert_half_precision_hooks_conform(&model, &case);
+        for seed in [39, 13] {
+            assert_half_precision_hooks_conform(&tiny_model(schedule, seed), &case);
+        }
     }
 }
 
@@ -205,6 +238,63 @@ proptest! {
         failing in any::<Index>(),
     ) {
         assert_abandoned_passes_leave_the_cache(&tiny_model(schedule, 51), &case, failing);
+    }
+
+    /// Every row goes on from its own tokens and their edits, however the rows moved and
+    /// ended before.
+    #[test]
+    fn sessions_conform(
+        schedule in prop::sample::select(Schedule::ALL.to_vec()),
+        session in random_sessions(VOCABULARY),
+    ) {
+        assert_session_conforms(&tiny_model(schedule, 65), &session, &STATES);
+    }
+}
+
+/// Rows with padding in front of, between, and behind their tokens.
+fn rows_with_holes() -> HookCase {
+    let rows: [&[Option<i64>]; 3] = [
+        &[None, Some(8), Some(25), Some(11), Some(4), Some(29)],
+        &[Some(12), None, Some(30), Some(9), None, Some(21)],
+        &[Some(7), Some(2), Some(19), None, None, None],
+    ];
+    HookCase::new(&rows, 6)
+}
+
+/// Passes in stages show and edit what a complete pass does.
+#[test]
+fn stages_conform() {
+    for schedule in Schedule::ALL {
+        assert_stages_conform(&tiny_model(schedule, 59), &rows_with_holes());
+    }
+}
+
+/// An attention policy takes the place of a block's rule, its window included.
+#[test]
+fn policies_conform() {
+    for schedule in Schedule::ALL {
+        assert_policies_conform(&tiny_model(schedule, 59), &rows_with_holes());
+    }
+}
+
+/// An edit inside attention reaches all later passes, for every way to split a padded text.
+#[test]
+fn every_split_conforms() {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), None, Some(25), Some(11)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    for schedule in Schedule::ALL {
+        assert_every_split_conforms(&tiny_model(schedule, 58), &rows);
+    }
+}
+
+/// Hooks see the text that is left after rows moved or lost tokens, and nothing of the rest.
+#[test]
+fn rearranged_caches_conform() {
+    // The full storage of every schedule can drop any number of tokens.
+    for schedule in Schedule::ALL {
+        assert_rearranged_caches_conform(&tiny_model(schedule, 57), [4, 1, 0]);
     }
 }
 
@@ -287,6 +377,38 @@ fn every_component_conforms() {
         let components = HookedModel::components(&model).unwrap();
         assert_eq!(components, expected.collect::<Vec<_>>());
         assert_components_conform(&model, &rows, 4);
+    }
+}
+
+/// Copies of the attentions, their norms included, compute what the originals do.
+#[test]
+fn copied_attentions_conform() {
+    let rows = [
+        [None, Some(12), Some(5), Some(30), Some(9), Some(21)].to_vec(),
+        [Some(17), Some(8), None, Some(11), Some(4), None].to_vec(),
+    ];
+    for schedule in Schedule::ALL {
+        let model = tiny_model(schedule, 66);
+        let window = model.config().layer_sliding_window(0);
+        let copies = model.model.layers.iter().map(|block| {
+            let copy = AttentionLayer::new(block.self_attn.clone());
+            let mut copy = copy.with_rope(model.model.rope).unwrap();
+            copy.window = window.and_then(NonZeroUsize::new);
+            copy
+        });
+        assert_copied_attentions_conform(&model, copies, &rows, 4);
+    }
+}
+
+/// Layers may keep a cache of their own, whose rows follow those of the model's.
+#[test]
+fn layers_with_memory_conform() {
+    let rows = [
+        [None, Some(12), Some(5), Some(30), Some(9), Some(21)].to_vec(),
+        [Some(17), None, Some(25), Some(11), Some(4), None].to_vec(),
+    ];
+    for schedule in Schedule::ALL {
+        assert_layers_with_memory_conform(&tiny_model(schedule, 61), &rows, 4, [4, 1, 0]);
     }
 }
 

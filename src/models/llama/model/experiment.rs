@@ -49,7 +49,7 @@ use crate::{
     experiment::{ExecutionContext, HiddenState},
     intervention::{Component, Hooks, Layer, PointInfo, Stack},
     models::shared::{
-        padding::padding_validity,
+        padding::{padding_validity, run_padded},
         patterns::{reject_nested_attentions, with_attention_patterns},
         validate_input,
     },
@@ -212,8 +212,9 @@ pub(crate) fn embed_with_hooks<B: Backend, G: DecoderGraph<B>>(
     input: CausalLmInput<B>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<HiddenState<B>> {
-    hooks.run(vec![embedding_point(graph)], |hooks| {
-        let device = graph.parameter_device();
+    let device = graph.parameter_device();
+    let (points, mask) = (vec![embedding_point(graph)], input.token_mask.clone());
+    run_padded(points, mask, &device, hooks, |hooks| {
         let validated = validate_input(&input, &device, &graph.input_contract())?;
         let positions = validated.require_positions(G::LABELS.inputs.position_ids)?;
         let hidden = hooks.apply(Stack::Decoder.embedding(), graph.embed(input.token_ids))?;
@@ -253,7 +254,8 @@ pub(crate) fn run_layers_with_hooks<B: Backend, G: DecoderGraph<B>>(
         .filter_map(|index| blocks.get(index).map(|block| (index, block)))
         .flat_map(|(index, block)| block.block_points(index))
         .collect();
-    hooks.run(points, |hooks| {
+    let (mask, device) = (state.context.token_mask.clone(), graph.parameter_device());
+    run_padded(points, mask, &device, hooks, |hooks| {
         validate_staged_state(graph, &state)?;
         state.validate_range(range.clone(), blocks.len())?;
         let context = &state.context;
@@ -294,7 +296,9 @@ pub(crate) fn normalize_with_hooks<B: Backend, G: DecoderGraph<B>>(
     mut state: HiddenState<B>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<HiddenState<B>> {
-    hooks.run(final_points(graph).to_vec(), |hooks| {
+    let points = final_points(graph).to_vec();
+    let (mask, device) = (state.context.token_mask.clone(), graph.parameter_device());
+    run_padded(points, mask, &device, hooks, |hooks| {
         validate_staged_state(graph, &state)?;
         state.ensure_raw(G::LABELS.field("normalize"))?;
         state.hidden = normalize_final(graph, state.hidden, hooks)?;

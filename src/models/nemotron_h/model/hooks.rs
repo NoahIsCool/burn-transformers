@@ -65,7 +65,7 @@ use crate::{
     models::shared::{
         DeferredChecks, ImplicitPositions, InputContract, check_nonempty_mask, ensure_same_device,
         hooked::{final_points, normalize_final},
-        padding::padding_validity,
+        padding::{padding_validity, run_padded},
         patterns::{reject_nested_attentions, without_attention},
         validate_input,
     },
@@ -159,7 +159,8 @@ impl<B: Backend> NemotronHModel<B> {
     ) -> Result<HiddenState<B>> {
         let embedding = Stack::Decoder.embedding();
         let points = vec![embedding.with_channels(self.config.hidden_size)];
-        hooks.run(points, |hooks| {
+        let device = self.embed_tokens.weight.lazy_device();
+        run_padded(points, input.token_mask.clone(), &device, hooks, |hooks| {
             let mut state = self.embed(input)?;
             state.hidden = hooks.apply(Stack::Decoder.embedding(), state.hidden)?;
             Ok(state)
@@ -200,7 +201,11 @@ impl<B: Backend> NemotronHModel<B> {
             .into_iter()
             .filter(|point| prefixes.iter().any(|prefix| point.name.starts_with(prefix)))
             .collect();
-        hooks.run(points, |hooks| self.run_layers_inner(state, range, hooks))
+        let device = self.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.run_layers_inner(state, range, hooks)
+        })
     }
 
     /// Validates a staged state and policies, then executes `range`.
@@ -309,7 +314,11 @@ impl<B: Backend> NemotronHModel<B> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
         let points = final_points(self.config.hidden_size).to_vec();
-        hooks.run(points, |hooks| self.normalize_inner(state, hooks))
+        let device = self.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.normalize_inner(state, hooks)
+        })
     }
 
     /// Checks a staged state's width, context, device, dtype, and position range.

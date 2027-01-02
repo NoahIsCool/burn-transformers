@@ -633,6 +633,32 @@ fn structural_pattern_runs_without_hooks_and_is_visible_to_observers() {
     }
 }
 
+/// Attention with a changed pattern reads the edited queries, keys, and values.
+#[test]
+fn edited_projections_reach_attention_with_a_changed_pattern() {
+    let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+        .init::<Flex>(&Default::default())
+        .unwrap();
+    let points = Layer::decoder(0).self_attention();
+    let attend = |projection, hooks: &mut Hooks<'_, Flex>| {
+        let halved = |pattern| Ok(pattern * 0.5);
+        module.attend_with_pattern(projection, None, None, false, points, hooks, halved)
+    };
+    let mut edited = projection();
+    edited.query = edited.query * 2.0;
+    edited.key = edited.key * -0.5;
+    edited.value = edited.value + 1.0;
+    let expected = attend(edited, &mut Hooks::new()).unwrap();
+    let mut hooks = Hooks::new();
+    hooks.edit(points.query(), |query| query * 2.0);
+    hooks.edit(points.key(), |key| key * -0.5);
+    hooks.edit(points.value(), |value| value + 1.0);
+    let actual = hooks
+        .run(points.all(), |hooks| attend(projection(), hooks))
+        .unwrap();
+    assert_eq!(values(actual), values(expected));
+}
+
 /// Hooks that need no attention matrix leave the configured kernel in place, bit for bit.
 #[test]
 fn hooks_away_from_the_matrix_keep_the_fused_kernel() {

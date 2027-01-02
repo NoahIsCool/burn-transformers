@@ -5,7 +5,7 @@ use burn::{
     tensor::{Bool, Int, Tensor, TensorData, Tolerance},
 };
 
-use super::super::tests_support;
+use super::super::tests_support::{self, Design};
 use super::*;
 #[cfg(feature = "autodiff")]
 use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
@@ -19,6 +19,7 @@ use crate::{
         deepseek_v2::DeepseekV2Config,
         shared::{
             expert_conformance::{assert_deep_experts_conform, assert_experts_conform, padded},
+            hook_conformance::{HookCase, assert_policies_conform, assert_stages_conform},
             recurrence_conformance::texts,
             test_support::{
                 assert_edit_failures_propagate, assert_staged_edit_failures_propagate,
@@ -569,6 +570,31 @@ fn staged_attention_policies_are_honored() {
         context.layer_attention = vec![(Layer::decoder(0), AttentionPolicy::bidirectional())];
     });
     assert!((bidirectional - causal).abs().max().into_scalar() > 1e-5);
+}
+
+/// Two rows for a check of the shared contract, one with padding before and between its tokens.
+fn rows_with_holes() -> HookCase {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), None, Some(4)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    HookCase::new(&rows, 5)
+}
+
+/// A policy's links and bias shape the attention of a staged layer, in both of its kernels.
+#[test]
+fn staged_policies_conform() {
+    for design in Design::ALL {
+        assert_policies_conform(&design.model(59), &rows_with_holes());
+    }
+}
+
+/// Stages show and edit every point as the complete pass does.
+#[test]
+fn stages_conform() {
+    for design in Design::ALL {
+        assert_stages_conform(&design.model(59), &rows_with_holes());
+    }
 }
 
 /// Invalid stage boundaries, foreign layers, and double normalization are rejected.

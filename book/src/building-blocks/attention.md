@@ -153,8 +153,8 @@ let state = model.run_layers(state, 0..model.num_layers())?;
 
 - A policy for one block wins over the policy for the whole pass.
 - A policy replaces the block's own rule: with `causal()`, a sliding-window block sees
-  the whole past. Two kinds of model keep their window under every policy: Qwen3-MoE
-  with `use_sliding_window`, and Nemotron-H with `attention_window`.
+  the whole past. Only Nemotron-H with `attention_window` keeps its window under every
+  policy.
 - Padding stays blocked whatever the policy says.
 - `AttentionPolicy::causal().with_bias(bias)` adds a tensor to the scores instead
   of blocking entries. Differential attention, DeltaNet, and Mamba-2 do not accept a

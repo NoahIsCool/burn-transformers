@@ -9,6 +9,7 @@ use crate::{
         deepseek_v2::{DeepseekScoringFunction, DeepseekTopKMethod, DeepseekV2CheckpointOptions},
         shared::weight_conformance::varied_parameters,
     },
+    moe::RouterScoring,
 };
 
 /// The released designs, each with a dense and a routed block.
@@ -38,6 +39,14 @@ impl Design {
                 ..reference_v2_config()
             },
             Self::V3 => reference_v3_config(),
+        }
+    }
+
+    /// Returns how the router turns its scores into weights.
+    pub(crate) fn scoring(self) -> RouterScoring {
+        match self {
+            Self::Lite | Self::V2 => RouterScoring::Softmax,
+            Self::V3 => RouterScoring::Sigmoid,
         }
     }
 

@@ -9,11 +9,11 @@
 //! y  = x' + MLP(N₂(x'))
 //! ```
 //!
-//! [`RoutedLayer::run`] is the only implementation of these two lines, of the activation
-//! points along them, and of the parts that an added layer can replace.
-//! [`RoutedStack::run`] adds the embedding and the final norm. A family's layer type names
-//! its modules and evaluates its MLP. Complete, staged, and cached passes differ only in
-//! where attention finds its keys, which [`LayerKeys`] abstracts.
+//! [`RoutedLayer::run`] is the only implementation of these two lines. [`run_branch`] evaluates
+//! each of the two branches behind its norm, emits the activation points around it, and lets an
+//! added layer take its place. [`RoutedStack::run`] adds the embedding and the final norm. A
+//! family's layer type names its modules and evaluates its MLP. Complete, staged, and cached
+//! passes differ only in where attention finds its keys, which [`LayerKeys`] abstracts.
 //!
 //! The scores of the routers are an output of the model beside its activations: the
 //! auxiliary losses read them. They leave each block next to the residual stream, and are
@@ -28,14 +28,17 @@ use crate::{
     CausalLmOutput, ForwardOptions, LogitsSelection, Result, TokenMask,
     architecture::RouterDiagnostics,
     attention::{AttentionProjection, GroupedQueryAttention},
-    intervention::{AttentionPoints, Hooks, Layer, Point, PointInfo, Stack},
+    intervention::{AttentionPoints, Hooks, Layer, PointInfo, Stack},
     models::qwen3_5::model::batch::CompactBatch,
     normalization::RmsNorm,
     operations,
     position::{RotaryAngles, apply_rotary},
 };
 
-use super::rows::StatefulRows;
+use super::{
+    hooked::{branch_points, final_points, normalize_final, run_branch},
+    rows::StatefulRows,
+};
 
 // Keys.
 
@@ -133,18 +136,13 @@ pub(crate) trait RoutedLayer<B: Backend> {
         let hidden = hooks.around(layer.block(), residual, |residual, hooks| {
             let attention = self.attention_branch(residual.clone(), index, keys, hooks)?;
             let hidden = hooks.apply(layer.residual_mid(), residual + attention)?;
-            let input = self.mlp_norm().forward_with_hooks(
-                hidden.clone(),
-                layer.mlp_norm_scale(),
-                hooks,
-            )?;
-            let input = hooks.apply(layer.mlp_input(), input)?;
-            let output = hooks.around(layer.mlp(), input, |input, hooks| {
+            let (component, norm) = (layer.mlp(), self.mlp_norm());
+            let output = run_branch(component, norm, hidden.clone(), hooks, |input, hooks| {
                 let (output, logits) = self.mlp(input, keys.token_mask(), layer, hooks)?;
                 router_logits = logits;
                 Ok(output)
             })?;
-            Ok(hidden + hooks.apply(layer.mlp_output(), output)?)
+            Ok(hidden + output)
         })?;
         Ok((hooks.apply(layer.residual_post(), hidden)?, router_logits))
     }
@@ -162,20 +160,14 @@ pub(crate) trait RoutedLayer<B: Backend> {
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
         let layer = Layer::decoder(index);
-        let input = self.attention_norm().forward_with_hooks(
-            residual,
-            layer.attention_norm_scale(),
-            hooks,
-        )?;
-        let input = hooks.apply(layer.attention_input(), input)?;
-        let output = hooks.around(layer.attention(), input, |input, hooks| {
+        let (component, norm) = (layer.attention(), self.attention_norm());
+        run_branch(component, norm, residual, hooks, |input, hooks| {
             let (attention, points) = (self.attention(), layer.self_attention());
             let mut projection = attention.project_self_with_hooks(input, points, hooks)?;
             (projection.query, projection.key) =
                 apply_rotary(projection.query, projection.key, keys.angles())?;
             keys.attend(index, attention, projection, points, hooks)
-        })?;
-        hooks.apply(layer.attention_output(), output)
+        })
     }
 
     /// Lists the points that [`Self::run`] emits as block `index`, in emission order.
@@ -191,21 +183,12 @@ pub(crate) trait RoutedLayer<B: Backend> {
     fn points(&self, index: usize) -> Vec<PointInfo> {
         let layer = Layer::decoder(index);
         let width = self.attention().hidden_size;
-        let hidden = |point: Point<3>| point.with_channels(width);
-        let mut points = vec![
-            hidden(layer.residual_pre()),
-            layer.attention_norm_scale().with_channels(1),
-            hidden(layer.attention_input()),
-        ];
-        points.extend(self.attention().activation_points(layer.self_attention()));
-        points.extend([
-            hidden(layer.attention_output()),
-            hidden(layer.residual_mid()),
-            layer.mlp_norm_scale().with_channels(1),
-            hidden(layer.mlp_input()),
-        ]);
-        points.extend(self.mlp_points(layer));
-        points.extend([hidden(layer.mlp_output()), hidden(layer.residual_post())]);
+        let attention = self.attention().activation_points(layer.self_attention());
+        let mut points = vec![layer.residual_pre().with_channels(width)];
+        points.extend(branch_points(layer.attention(), width, attention));
+        points.push(layer.residual_mid().with_channels(width));
+        points.extend(branch_points(layer.mlp(), width, self.mlp_points(layer)));
+        points.push(layer.residual_post().with_channels(width));
         points
     }
 }
@@ -273,9 +256,7 @@ impl<B: Backend, L: RoutedLayer<B>> RoutedStack<'_, B, L> {
         hidden: Tensor<B, 3>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let scale = Stack::Decoder.final_norm_scale();
-        let hidden = self.norm.forward_with_hooks(hidden, scale, hooks)?;
-        hooks.apply(Stack::Decoder.final_norm(), hidden)
+        normalize_final(self.norm, hidden, hooks)
     }
 
     /// Runs the whole decoder on `[batch, token]` IDs over `keys`.
@@ -326,10 +307,7 @@ impl<B: Backend, L: RoutedLayer<B>> RoutedStack<'_, B, L> {
 
     /// Lists the points of [`Self::normalize`] in emission order.
     pub(crate) fn final_points(&self) -> [PointInfo; 2] {
-        [
-            Stack::Decoder.final_norm_scale().with_channels(1),
-            Stack::Decoder.final_norm().with_channels(self.width()),
-        ]
+        final_points(self.width())
     }
 
     /// Lists every point of a complete pass in emission order.
