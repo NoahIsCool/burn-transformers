@@ -655,7 +655,8 @@ impl TensorHarness {
     /// Writes the full-storage groups ahead, reads through them, then finishes the step.
     ///
     /// Outside a transaction the full and latent groups write ahead; inside
-    /// one only the in-place latent group can.
+    /// one only the in-place latent group can. The read must show a row with
+    /// new tokens its history and those tokens, and an idle row no key.
     fn write_ahead(&mut self, counts: &[usize], finish: Finish) -> bool {
         let valid = self.fits(counts);
         let tokens = self.fresh_tokens(counts);
@@ -693,8 +694,11 @@ impl TensorHarness {
                     .read_kv_through(&step, group, layer, plan)
                     .expect("read through");
                 for (row, new) in tokens.iter().enumerate() {
-                    let mut expected = self.history.working(row);
-                    expected.extend(new);
+                    let mut expected = Vec::new();
+                    if !new.is_empty() {
+                        expected.extend(self.history.working(row));
+                        expected.extend(new);
+                    }
                     check_batched_row(&read, row, &expected, 0, shape, layer, group);
                 }
             }

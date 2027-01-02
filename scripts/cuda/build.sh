@@ -42,15 +42,24 @@ identities() {
 }
 identities & identities_pid=$!
 
+# Every campaign compiles into the same folder. There Cargo gives this crate's library the same file
+# name for each checkout and judges it by file times, so the library of another commit counts as
+# current when it was built after this source was checked out. Hence this crate's own files are
+# removed first; those of its dependencies stay.
+crate=$(cargo +"$TOOLCHAIN" pkgid --locked --offline) || exit 16
+cargo +"$TOOLCHAIN" clean --locked --offline --release -p "$crate" || exit 16
+
 status=0
+rm -f "$JOBS/build-failed"
 # build <set> <cargo arguments...>: one `cargo test --no-run`, then copy its executables to $BIN.
+# A failure is also written to $JOBS/build-failed, which keeps the GPU jobs from running.
 build() {
   local set=$1 start json; shift
   json=$LOGS/build-$set.json
   start=$(date +%s)
   echo "BUILD $set :: cargo test --locked --offline --no-run --release $*"
   cargo +"$TOOLCHAIN" test --locked --offline --no-run --release "$@" \
-    --message-format=json-render-diagnostics > "$json" || { status=21; echo "BUILD $set FAILED"; }
+    --message-format=json-render-diagnostics > "$json" || { status=21; echo "BUILD $set FAILED" | tee -a "$JOBS/build-failed"; }
   echo "BUILD $set secs=$(( $(date +%s) - start )) warnings=$(grep -c '"level":"warning"' "$json")"
   python3 -I "$JOBS/artifacts.py" "$json" | while IFS='=' read -r name exe; do
     install -m 755 "$exe" "$BIN/$set-$name"
@@ -61,8 +70,8 @@ for set in "${SETS[@]}"; do
     main)
       targets=(--lib)
       for t in backend_parity tiny_goldens_llama tiny_goldens_gemma tiny_goldens_gpt_oss tiny_goldens_deepseek \
-               tiny_goldens_fp8 llama_family_artifacts gemma_artifacts gpt_oss_artifacts flan_t5_small \
-               cuda_operations cuda_logits qwen35_cuda cuda_benchmarks; do
+               tiny_goldens_fp8 serving_backends llama_family_artifacts gemma_artifacts gpt_oss_artifacts \
+               flan_t5_small cuda_operations cuda_logits qwen35_cuda cuda_benchmarks; do
         [ -f "tests/$t.rs" ] && targets+=(--test "$t")
       done
       build main --features cuda,tokenizers,chat-templates,autodiff "${targets[@]}";;

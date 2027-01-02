@@ -1,0 +1,47 @@
+# A separate package with its own lock file, like fuzz/, so that the library
+# gains no dependency on an HTTP stack. SERVING.md is its guide.
+[package]
+name = "transformers-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MIT OR Apache-2.0"
+description = "OpenAI-compatible HTTP server for one local checkpoint on burn-transformers"
+publish = false
+
+[lib]
+name = "transformers_server"
+
+[[bin]]
+name = "transformers-server"
+path = "src/main.rs"
+
+# Backends that the binary contains; `--backend` chooses between them.
+[features]
+default = ["flex"]
+flex = ["transformers/flex"]
+metal = ["transformers/metal"]
+cuda = ["transformers/cuda"]
+
+[dependencies]
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio"] }
+burn = { version = "=0.21.0", default-features = false, features = ["std"] }
+clap = { version = "4.6.1", default-features = false, features = ["derive", "error-context", "help", "std", "suggestions", "usage"] }
+futures-util = { version = "0.3.32", default-features = false }
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.157"
+subtle = "2.6.1"
+thiserror = "2.0.18"
+tokio = { version = "1.52.1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = { version = "0.1.44", default-features = false, features = ["std"] }
+tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt"] }
+# The package is `burn-transformers`; the key keeps the `transformers` import path.
+transformers = { package = "burn-transformers", path = "..", default-features = false, features = ["std", "chat-templates"] }
+
+[dev-dependencies]
+proptest = "1.9.0"
+tempfile = "3.27.0"
+tokio = { version = "1.52.1", features = ["io-util", "test-util"] }
+
+[workspace]
+members = ["."]

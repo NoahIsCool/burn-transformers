@@ -6,6 +6,11 @@
 //! KV cache, the terminal state is not invertible. Speculative decoding must
 //! therefore stage the state *after every proposed token* and select the
 //! accepted terminal snapshot, rather than trying to subtract rejected updates.
+//!
+//! Row indices of reads and writes count the *focused* rows of the owning
+//! decode state (all of them by default); see
+//! [`TensorDecodeState::focus_rows`](super::TensorDecodeState::focus_rows).
+//! Forks, row copies, and row clearing live in the `rows` submodule.
 
 use core::num::NonZeroUsize;
 use core::ops::Range;
@@ -13,9 +18,11 @@ use core::ops::Range;
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend};
 
 use crate::cache::retention::first_inexact_recurrent_rewind;
+use crate::cache::rows::row_runs;
 use crate::cache::{CacheConfig, DecodeStateError};
 use crate::operations;
 
+use super::focus::RowFocus;
 use super::kv::validate_batch;
 use super::plan::{check_staged_commit, checked_product, rows_cleared_by_truncate, staging_end};
 use super::{
@@ -23,9 +30,11 @@ use super::{
 };
 
 mod plan;
+mod rows;
 
 pub(crate) use self::plan::{first_nonuniform_offset, last_snapshot};
 use self::plan::{flat_snapshot_indices, uniform_snapshot};
+pub(crate) use self::rows::RecurrentRowPlan;
 
 /// Validated geometry for DeltaNet/Mamba2-style recurrent layer state.
 ///
@@ -226,7 +235,7 @@ struct RecurrentLayer<B: Backend> {
 pub(crate) struct PreparedRecurrentStateWrite<B: Backend> {
     /// Validated destination layer index.
     layer: usize,
-    /// Validated destination batch-row index.
+    /// Validated destination among the allocated rows, whatever the focus.
     sequence: usize,
     /// Validated single-row replacement matrix state.
     matrix: Tensor<B, 4>,
@@ -243,8 +252,51 @@ pub(crate) struct PreparedRecurrentBatchWrite<B: Backend> {
     matrix: Tensor<B, 4>,
     /// New histories `[batch, channels, width]`.
     convolution: Tensor<B, 3>,
-    /// Rows that keep committed state (`true`), or `None` when all rows change.
-    keep: Option<Tensor<B, 1, Bool>>,
+    /// Rows that take the new state.
+    changed: ChangedRows<B>,
+}
+
+/// Rows of a batched write that take the new state; the others keep theirs.
+#[derive(Debug)]
+enum ChangedRows<B: Backend> {
+    /// Every row, assigned in one piece.
+    All,
+    /// Runs of neighbouring rows, assigned one by one.
+    Runs(
+        /// Ascending, disjoint rows of the focus.
+        Vec<Range<usize>>,
+    ),
+    /// Every row but some, assigned in one piece after a selection.
+    AllBut(
+        /// `true` for a row that keeps its committed state.
+        Tensor<B, 1, Bool>,
+    ),
+}
+
+impl<B: Backend> ChangedRows<B> {
+    /// Chooses the cheapest way to leave out the rows whose `active` flag is false.
+    ///
+    /// Assigning runs touches the changed rows only, which is the least work
+    /// where an assignment happens `in_place`. An accelerator launches one
+    /// kernel per assignment whatever its size. A selection takes one launch
+    /// per tensor for any number of idle rows, so there it replaces the
+    /// assignments of two or more runs.
+    fn new(active: &[bool], in_place: bool, device: &B::Device) -> Self {
+        if !active.contains(&false) {
+            return Self::All;
+        }
+        let unused = vec![0; active.len()];
+        let counts: Vec<usize> = active.iter().map(|&row| usize::from(row)).collect();
+        let runs = row_runs(&unused, &unused, &counts);
+        if in_place || runs.len() <= 1 {
+            return Self::Runs(runs.iter().map(|run| run.first_row..run.end_row).collect());
+        }
+        let idle: Vec<bool> = active.iter().map(|&row| !row).collect();
+        Self::AllBut(Tensor::from_data(
+            TensorData::new(idle, [active.len()]),
+            device,
+        ))
+    }
 }
 
 /// A validated staging of post-token snapshots for a contiguous row range.
@@ -362,6 +414,8 @@ pub struct RecurrentStateCache<B: Backend> {
     staged_lengths: Vec<Vec<usize>>,
     /// Whether a transaction currently owns the snapshot allocations.
     staging_active: bool,
+    /// Rows that reads and writes address; always all rows while staging.
+    focus: RowFocus,
 }
 
 impl<B: Backend> RecurrentStateCache<B> {
@@ -501,6 +555,7 @@ impl<B: Backend> RecurrentStateCache<B> {
             layers,
             staged_lengths: vec![vec![0; batch_size]; spec.layers()],
             staging_active: false,
+            focus: RowFocus::all(batch_size),
         })
     }
 
@@ -540,11 +595,12 @@ impl<B: Backend> RecurrentStateCache<B> {
         Ok(&self.layer(layer)?.convolution)
     }
 
-    /// Borrows a layer's whole-batch matrix and convolution state.
+    /// Borrows a layer's complete matrix and convolution allocations.
     ///
-    /// Batched models read every row at once here (or through
-    /// [`read_working_batch`](Self::read_working_batch) during speculation)
-    /// and publish all rows with one
+    /// These hold every allocated row, focused or not. Batched models read
+    /// the rows of their step through
+    /// [`read_working_batch`](Self::read_working_batch) and publish them with
+    /// one
     /// [`TensorStepWrites::push_recurrent_batch`](super::TensorStepWrites::push_recurrent_batch),
     /// avoiding a host-side loop over sequences.
     ///
@@ -572,7 +628,7 @@ impl<B: Backend> RecurrentStateCache<B> {
         matrix: Tensor<B, 4>,
         convolution: Tensor<B, 3>,
     ) -> TensorCacheResult<()> {
-        let rows = self.config.sequence_count();
+        let rows = self.focus.len();
         let write = self.prepare_batch_state(layer, matrix, convolution, &vec![true; rows])?;
         self.apply_batch_state_writes(vec![write]);
         Ok(())
@@ -580,9 +636,8 @@ impl<B: Backend> RecurrentStateCache<B> {
 
     /// Validates a whole-batch terminal-state replacement that keeps inactive rows.
     ///
-    /// Rows with `active[b] == false` keep their committed state: applying
-    /// selects them from the old tensor with one `mask_where`, so a ragged
-    /// step needs no per-row assignment. When every row is active the input
+    /// Rows with `active[b] == false` keep their committed state, and nothing
+    /// needs to be computed for them. When every row is active the input
     /// replaces the state with a single full-range assignment.
     pub(crate) fn prepare_batch_state(
         &self,
@@ -597,7 +652,7 @@ impl<B: Backend> RecurrentStateCache<B> {
             });
         }
         self.validate_batch_state_pair(layer, &matrix, &convolution)?;
-        let rows = self.config.sequence_count();
+        let rows = self.focus.len();
         if active.len() != rows {
             return Err(DecodeStateError::SequenceCountMismatch {
                 expected: rows,
@@ -605,42 +660,49 @@ impl<B: Backend> RecurrentStateCache<B> {
             }
             .into());
         }
-        let keep = active.contains(&false).then(|| {
-            Tensor::<B, 1, Bool>::from_data(
-                TensorData::new(active.iter().map(|&row| !row).collect::<Vec<_>>(), [rows]),
-                &self.device,
-            )
-        });
+        let in_place = operations::is_inference_flex::<B>(&self.device);
         Ok(PreparedRecurrentBatchWrite {
             layer,
             matrix,
             convolution,
-            keep,
+            changed: ChangedRows::new(active, in_place, &self.device),
         })
     }
 
     /// Applies prepared whole-batch state writes; every fallible check already ran.
     pub(crate) fn apply_batch_state_writes(&mut self, writes: Vec<PreparedRecurrentBatchWrite<B>>) {
         let spec = self.spec;
-        let rows = self.config.sequence_count();
+        let focus = self.focus;
+        let rows = focus.len();
         for write in writes {
             let state = &mut self.layers[write.layer];
             let (mut matrix, mut convolution) = (write.matrix, write.convolution);
-            if let Some(keep) = write.keep {
-                let matrix_mask = keep
-                    .clone()
-                    .reshape([rows, 1, 1, 1])
-                    .expand(spec.matrix_shape(rows));
-                let convolution_mask = keep
-                    .reshape([rows, 1, 1])
-                    .expand(spec.convolution_shape(rows));
-                matrix = matrix.mask_where(matrix_mask, state.matrix.clone());
-                convolution = convolution.mask_where(convolution_mask, state.convolution.clone());
+            match write.changed {
+                ChangedRows::Runs(runs) => {
+                    for run in runs {
+                        assign_rows(&mut state.matrix, focus, &matrix, &run);
+                        assign_rows(&mut state.convolution, focus, &convolution, &run);
+                    }
+                    continue;
+                }
+                ChangedRows::AllBut(kept) => {
+                    let (old_matrix, old_convolution) = focused_state(state, focus);
+                    let matrix_mask = kept
+                        .clone()
+                        .reshape([rows, 1, 1, 1])
+                        .expand(spec.matrix_shape(rows));
+                    let convolution_mask = kept
+                        .reshape([rows, 1, 1])
+                        .expand(spec.convolution_shape(rows));
+                    matrix = matrix.mask_where(matrix_mask, old_matrix);
+                    convolution = convolution.mask_where(convolution_mask, old_convolution);
+                }
+                ChangedRows::All => {}
             }
             operations::assign_region(
                 &mut state.matrix,
                 [
-                    0..rows,
+                    focus.range(),
                     0..spec.state_heads(),
                     0..spec.state_rows(),
                     0..spec.state_columns(),
@@ -650,7 +712,7 @@ impl<B: Backend> RecurrentStateCache<B> {
             operations::assign_region(
                 &mut state.convolution,
                 [
-                    0..rows,
+                    focus.range(),
                     0..spec.convolution_channels(),
                     0..spec.convolution_width(),
                 ],
@@ -670,7 +732,7 @@ impl<B: Backend> RecurrentStateCache<B> {
         sequence: usize,
     ) -> TensorCacheResult<RecurrentStateRead<B>> {
         let state = self.layer(layer)?;
-        validate_sequence(sequence, self.config.sequence_count())?;
+        let sequence = self.allocated_row(sequence)?;
         Ok(RecurrentStateRead {
             matrix: state.matrix.clone().slice([
                 sequence..sequence + 1,
@@ -702,13 +764,15 @@ impl<B: Backend> RecurrentStateCache<B> {
         sequence: usize,
     ) -> TensorCacheResult<RecurrentStateRead<B>> {
         let state = self.layer(layer)?;
-        validate_sequence(sequence, self.config.sequence_count())?;
-        let staged = self.staged_lengths[layer][sequence];
-        // The verified `last_snapshot` selects snapshot `staged - 1`, the
+        validate_sequence(sequence, self.focus.len())?;
+        if !self.staging_active {
+            return self.read_sequence(layer, sequence);
+        }
+        // Staging always covers every row, so `sequence` is also the allocated
+        // row. The verified `last_snapshot` selects snapshot `staged - 1`, the
         // state after the last proposal token.
-        let snapshot = match last_snapshot(staged) {
-            Some(snapshot) if self.staging_active => snapshot,
-            _ => return self.read_sequence(layer, sequence),
+        let Some(snapshot) = last_snapshot(self.staged_lengths[layer][sequence]) else {
+            return self.read_sequence(layer, sequence);
         };
         let matrix = state
             .staged_matrix
@@ -748,7 +812,9 @@ impl<B: Backend> RecurrentStateCache<B> {
     /// committed state when `s_b == 0`. Three cases avoid touching more state
     /// than they return:
     ///
-    /// * no row staged (or no transaction): the committed handles are cloned;
+    /// * no row staged (or no transaction): the committed handles are cloned
+    ///   (or, for a narrowed focus, one slice of its contiguous rows, which
+    ///   the Flex CPU backend copies into a buffer of its own);
     /// * every row staged the same `s > 0`: one slice of snapshot `s - 1` over
     ///   the whole batch;
     /// * ragged: the contiguous `[batch, proposal, ...]` staging tensor is
@@ -769,14 +835,25 @@ impl<B: Backend> RecurrentStateCache<B> {
     ) -> TensorCacheResult<RecurrentBatchStateRead<B>> {
         let state = self.layer(layer)?;
         let staged_lengths = &self.staged_lengths[layer];
-        let staged_rows: Vec<bool> = staged_lengths.iter().map(|&length| length > 0).collect();
-        if !self.staging_active || !staged_rows.contains(&true) {
+        if !self.staging_active || staged_lengths.iter().all(|&length| length == 0) {
+            let (mut matrix, mut convolution) = focused_state(state, self.focus);
+            if !self.focus.is_all() {
+                // Flex multiplies a view that starts inside a buffer by
+                // broadcast factors one element at a time, which took a third
+                // of a Qwen3.5 step. The copy costs nothing extra: a
+                // recurrence updates the whole state, and copies a shared
+                // buffer before its first write anyway.
+                matrix = operations::contiguous_where_preferred(matrix);
+                convolution = operations::contiguous_where_preferred(convolution);
+            }
             return Ok(RecurrentBatchStateRead {
-                matrix: state.matrix.clone(),
-                convolution: state.convolution.clone(),
-                staged_rows,
+                matrix,
+                convolution,
+                staged_rows: vec![false; self.focus.len()],
             });
         }
+        // Staging always covers every row, so focused and allocated rows agree.
+        let staged_rows: Vec<bool> = staged_lengths.iter().map(|&length| length > 0).collect();
         let staged_matrix = state
             .staged_matrix
             .as_ref()
@@ -917,7 +994,7 @@ impl<B: Backend> RecurrentStateCache<B> {
         self.validate_state_pair(layer, sequence, &matrix, &convolution)?;
         Ok(PreparedRecurrentStateWrite {
             layer,
-            sequence,
+            sequence: self.allocated_row(sequence)?,
             matrix,
             convolution,
         })
@@ -1119,7 +1196,7 @@ impl<B: Backend> RecurrentStateCache<B> {
     /// Returns an error for an invalid layer or sequence.
     pub fn staged_length(&self, layer: usize, sequence: usize) -> TensorCacheResult<usize> {
         self.layer(layer)?;
-        validate_sequence(sequence, self.config.sequence_count())?;
+        let sequence = self.allocated_row(sequence)?;
         Ok(self.staged_lengths[layer][sequence])
     }
 
@@ -1172,6 +1249,10 @@ impl<B: Backend> RecurrentStateCache<B> {
         if self.spec.staging_capacity() == 0 {
             return Err(TensorCacheError::StagingDisabled);
         }
+        debug_assert!(
+            self.focus.is_all(),
+            "the decode state focuses all rows first"
+        );
         for lengths in &mut self.staged_lengths {
             lengths.fill(0);
         }
@@ -1298,6 +1379,16 @@ impl<B: Backend> RecurrentStateCache<B> {
         }
     }
 
+    /// Maps a focused row to its row in the tensors, rejecting rows out of focus.
+    fn allocated_row(&self, sequence: usize) -> TensorCacheResult<usize> {
+        self.focus
+            .allocated(sequence)
+            .ok_or(TensorCacheError::SequenceOutOfBounds {
+                sequence,
+                batch_size: self.focus.len(),
+            })
+    }
+
     /// Returns a checked immutable layer reference.
     fn layer(&self, layer: usize) -> TensorCacheResult<&RecurrentLayer<B>> {
         self.layers
@@ -1317,7 +1408,7 @@ impl<B: Backend> RecurrentStateCache<B> {
         convolution: &Tensor<B, 3>,
     ) -> TensorCacheResult<()> {
         self.layer(layer)?;
-        validate_sequence(sequence, self.config.sequence_count())?;
+        validate_sequence(sequence, self.focus.len())?;
         validate_tensor_4(
             matrix,
             "recurrent matrix",
@@ -1345,14 +1436,14 @@ impl<B: Backend> RecurrentStateCache<B> {
         validate_tensor_4(
             matrix,
             "recurrent matrix batch",
-            self.spec.matrix_shape(self.config.sequence_count()),
+            self.spec.matrix_shape(self.focus.len()),
             self.spec.matrix_dtype(),
             &self.device,
         )?;
         validate_tensor_3(
             convolution,
             "convolution state batch",
-            self.spec.convolution_shape(self.config.sequence_count()),
+            self.spec.convolution_shape(self.focus.len()),
             self.spec.convolution_dtype(),
             &self.device,
         )
@@ -1584,6 +1675,40 @@ fn validate_tensor_metadata<B: Backend, const D: usize>(
     Ok(())
 }
 
+/// Views the focused rows of a layer's committed state.
+///
+/// All rows are the shared handles themselves, so the common case stays free
+/// of any slicing.
+fn focused_state<B: Backend>(
+    state: &RecurrentLayer<B>,
+    focus: RowFocus,
+) -> (Tensor<B, 4>, Tensor<B, 3>) {
+    let (matrix, convolution) = (state.matrix.clone(), state.convolution.clone());
+    if focus.is_all() {
+        return (matrix, convolution);
+    }
+    let [_, heads, rows, columns] = matrix.dims();
+    let [_, channels, width] = convolution.dims();
+    (
+        matrix.slice([focus.range(), 0..heads, 0..rows, 0..columns]),
+        convolution.slice([focus.range(), 0..channels, 0..width]),
+    )
+}
+
+/// Assigns the rows `run` of `values`, which has one row per focused row, to `stored`.
+fn assign_rows<B: Backend, const D: usize>(
+    stored: &mut Tensor<B, D>,
+    focus: RowFocus,
+    values: &Tensor<B, D>,
+    run: &Range<usize>,
+) {
+    let mut region = values.dims().map(|extent| 0..extent);
+    region[0] = run.clone();
+    let rows = values.clone().slice(region.clone());
+    region[0] = focus.allocated_range(run);
+    operations::assign_region(stored, region, rows);
+}
+
 /// Assigns one committed matrix row.
 fn assign_matrix_row<B: Backend>(
     destination: &mut Tensor<B, 4>,
@@ -1632,8 +1757,15 @@ fn select_batch_4<B: Backend>(tensor: &mut Tensor<B, 4>, indices: &Tensor<B, 1, 
 }
 
 /// Replaces a tensor with same-shape zeros, preserving dtype and device.
+///
+/// The old tensor is released first, so the zeros can take its memory. Without
+/// that, a device whose memory a cache nearly fills could never reset it.
 fn zero_tensor<B: Backend, const D: usize>(tensor: &mut Tensor<B, D>) {
-    tensor.inplace(|value| value.zeros_like());
+    tensor.inplace(|value| {
+        let (shape, dtype, device) = (value.shape(), value.dtype(), value.device());
+        drop(value);
+        Tensor::zeros(shape, (&device, dtype))
+    });
 }
 
 #[cfg(test)]

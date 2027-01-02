@@ -54,7 +54,7 @@ use crate::{
     CausalLmInput, Error, Result, TokenMask,
     attention::{AttentionProjection, GroupedQueryAttention},
     cache::{
-        CacheConfig, KvBatchReadPlan, KvBatchSegment, NativeKvCacheSpec, StepBank,
+        CacheConfig, KvBatchReadPlan, KvBatchSegment, KvLayerPair, NativeKvCacheSpec, StepBank,
         TensorDecodeState, TensorStepWrites,
     },
     intervention::{AttentionPoints, Hooks, KeyAxis, PassLayout},
@@ -139,6 +139,47 @@ impl CacheLayout {
                 bank.native_kv(group.index)
                     .is_ok_and(|cache| cache.spec() == group.spec)
             })
+    }
+
+    /// Pairs the storage of every decoder layer in `source` with its storage here.
+    ///
+    /// Both layouts describe one model, but capacities may differ, and a
+    /// sliding layer lives in the ring group only when its window is below
+    /// the capacity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Cache`] when the layouts have different layer counts.
+    pub(crate) fn fed_by(&self, source: &Self) -> Result<Vec<KvLayerPair>> {
+        let own = self.locations();
+        let other = source.locations();
+        if own.len() != other.len() {
+            return Err(Error::Cache(format!(
+                "cannot copy rows from a decode state of {} layers into one of {}",
+                other.len(),
+                own.len()
+            )));
+        }
+        Ok(other
+            .into_iter()
+            .zip(own)
+            .map(|(source, destination)| KvLayerPair {
+                source,
+                destination,
+            })
+            .collect())
+    }
+
+    /// Returns the `(group, layer)` indices of every decoder layer, in model order.
+    fn locations(&self) -> Vec<(usize, usize)> {
+        let index = |group: Option<CacheGroup>| group.map_or(0, |group| group.index);
+        self.slots
+            .iter()
+            .map(|slot| match *slot {
+                CacheSlot::Full(layer) => (index(self.full), layer),
+                CacheSlot::Ring(layer) => (index(self.ring), layer),
+            })
+            .collect()
     }
 
     /// Returns where layer `layer` lives: its group, its index there, and whether that is a ring.

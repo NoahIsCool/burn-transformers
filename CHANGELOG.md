@@ -372,6 +372,33 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   `scripts/generate_tokenization_goldens.py` regenerate and check the pinned
   DiffLlama and tokenizer and chat-template goldens.
 
+#### Serving
+
+- An OpenAI-compatible HTTP server in `server/`, a package of its own, so the
+  library gains no dependency. It answers completions and chats, streamed or
+  whole, from a SafeTensors folder, a GGUF file, or a model in the Hugging Face
+  cache. Guide: [SERVING.md](SERVING.md).
+- Continuous batching without HTTP: `serving::Engine` runs many generations at
+  once on any `CausalLanguageModel`. Requests join and leave between two tokens,
+  each with its own settings, seed, stop tokens, and limits. Long prompts are
+  read in parts, and requests that begin alike share the computation of that
+  beginning. Every request gets the tokens that `generate_causal` gives to it
+  alone, except where two candidates differ by no more than the rounding of a
+  batch. Example: `continuous_batching`.
+- Rows of a decode state are sessions that can be copied: `DecodeState` gains
+  `fork`, `copy_rows`, `copy_rows_within`, `clear_rows`, `reusable_prefix`, and
+  `focus_rows`, across batch sizes and capacities and without running the model.
+  `save` and `load` keep a state in a SafeTensors file, which is checked as
+  untrusted input. Every family implements them, and so do `TensorDecodeState`,
+  for models of your own, and an `ExtendedModel` whose layers remember no earlier
+  tokens (`LayerState::remembers_nothing`); for other states their defaults
+  return an error.
+- `serving::DeviceWatch` notices when a GPU ran out of memory, which Burn 0.21
+  does not report ([docs/upstream/22](docs/upstream/22-cubecl-lost-allocations.md)).
+- `LocalTokenizer::set_chat_template`, and
+  `AutoCausalConfigRef::maximum_positions`, the most tokens that one sequence of a
+  model may have.
+
 #### Earlier in this cycle (v0.2 and v0.3)
 
 - A v0.2 intervention interface: typed computation points, token/head/
@@ -1052,11 +1079,13 @@ code written against unreleased sources.
 - Packaging: the source archive now includes `verus/*.rs` and
   `verus/README.md`, which `tests/verus_harness.rs` reads, so `cargo test`
   passes from the extracted archive (all three Verus structure tests failed
-  there before). The package gate now runs the archive's test suite. The tiny
-  test models (`tests/fixtures/tiny_goldens`, `tests/fixtures/gguf_models`) and
-  the integration tests that load them are only in the repository, because
-  random weights hardly compress; the unit tests of the loaders write their own
-  small checkpoints, so they also run from the archive.
+  there before). The package gate now runs the archive's test suite, with build
+  files of its own: under shared names, a later `cargo test` in the checkout
+  ran the archive's old tests. The tiny test models
+  (`tests/fixtures/tiny_goldens`, `tests/fixtures/gguf_models`) and the
+  integration tests that load them are only in the repository, because random
+  weights hardly compress; the unit tests of the loaders write their own small
+  checkpoints, so they also run from the archive.
 - Dependencies: the lockfiles take the fixes for ten RustSec advisories that
   CI reported on December 21 (`serde_json`, `url`, `rustls-webpki`,
   `webpki-roots`, `rustix`, `tokio`, `quinn-udp`, and `zstd-sys`) and replace
@@ -1117,16 +1146,17 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 26 Verus harnesses (3,426 verified, 0 errors, over 145 source files) prove
-  the integer planning of the cache ledger and rings, attention chunking and
-  projection widths, checkpoint layout, naming, and MXFP4 decoding (including
-  its thread partition), generation bookkeeping and speculative commits, MoE
-  dispatch, DeltaNet, Mamba-2, and MLA geometry, position indices,
-  configuration validation, selections, transfer plans, tokenizer layout and
-  chat-template scanning and budgets, family checkpoint loaders, and every
-  family's batching and cache-slot plans, including the configuration count
-  bounds and exact per-expert checkpoint inventories and one shared ceiling
-  division. See [verus/README.md](verus/README.md).
+- 27 Verus harnesses (3,529 verified, 0 errors, over 148 source files) prove
+  the integer planning of the cache ledger and rings, what a copied row of a
+  decode state contains, how the serving engine divides, places, and pauses its
+  work, attention chunking and projection widths, checkpoint layout, naming,
+  and MXFP4 decoding (including its thread partition), generation bookkeeping
+  and speculative commits, MoE dispatch, DeltaNet, Mamba-2, and MLA geometry,
+  position indices, configuration validation, selections, transfer plans,
+  tokenizer layout and chat-template scanning and budgets, family checkpoint
+  loaders, and every family's batching and cache-slot plans, including the
+  configuration count bounds and exact per-expert checkpoint inventories and
+  one shared ceiling division. See [verus/README.md](verus/README.md).
 - Functions that move elements of tensors are proved too: reading and writing
   the block that a hook selects, reshaping, and splitting, joining, and
   repeating attention heads (`src/layout.rs`). These proofs assume what six
@@ -1190,11 +1220,12 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   defect and is an expected failure in CI; this backend is validated for
   testing, not supported for inference
   ([SUPPORT.md](SUPPORT.md#cubecl-cpu-backend-validation)).
-- Seventeen fuzz targets (new: logits processing, chat templates, RoPE
+- Eighteen fuzz targets (new: logits processing, chat templates, RoPE
   parameters, SafeTensors headers, FP8 matrices, GGUF headers and imports, PEFT
-  adapters, attention connectivity, modular specs, dictionary files, and the MTP
-  bank of cache transactions) and property suites for generation, RoPE, and
-  connectivity; open findings are kept as ignored reproducers.
+  adapters, attention connectivity, modular specs, dictionary files, decode-state
+  files, and the MTP bank of cache transactions) and property suites for
+  generation, RoPE, and connectivity; open findings are kept as ignored
+  reproducers.
 - Ignored real-checkpoint gates for the Llama family, Gemma (including a
   long-context bundle), and gpt-oss, on Flex, Metal, and CUDA (FLAN-T5-small's
   release gate gained a CUDA variant too), and artifact-gated tokenizer and

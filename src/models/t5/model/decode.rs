@@ -58,6 +58,9 @@
 //! the lengths may hold its abandoned write-ahead tokens). A fully masked row
 //! produces exact zero hidden states and logits without changing its state.
 
+use core::ops::Range;
+use std::path::Path;
+
 use burn::tensor::{Bool, Int, Tensor, TensorData, backend::Backend};
 
 use crate::{
@@ -68,7 +71,7 @@ use crate::{
         TokenMask,
     },
     cache::{
-        CacheConfig, KvBatchReadPlan, KvCacheStorage, NativeKvCacheSpec, TensorCacheError,
+        CacheConfig, KvBatchReadPlan, KvCacheStorage, NativeKvCacheSpec, RowCopy, TensorCacheError,
         TensorDecodeState, TensorStepWrites,
     },
     intervention::Hooks,
@@ -90,6 +93,8 @@ use crate::models::shared::{
     prepare_stateful_rows, select_hidden_with_last_columns, validate_logits_selection,
 };
 use crate::models::t5::T5Config;
+
+mod session;
 
 /// Index of T5's sole homogeneous decoder self-attention cache group.
 const SELF_KV_GROUP: usize = 0;
@@ -469,6 +474,73 @@ impl<B: Backend> ArchitectureDecodeState<B> for T5DecodeState<B> {
     /// Returns the device on which every state tensor is allocated.
     fn device(&self) -> &B::Device {
         self.tensors.device()
+    }
+
+    /// Returns an independent state that shares its tensors until either side writes.
+    ///
+    /// The encoder binding never changes in place, so both states keep it.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            tensors: self.tensors.fork()?,
+            self_spec: self.self_spec,
+            cross: self.cross.clone(),
+        })
+    }
+
+    /// Replaces rows, together with the encoder output bound to them.
+    ///
+    /// Both states must have bound sources of equal length, or this state none
+    /// and every row be replaced; otherwise nothing changes.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        self.copy_bound_rows(source, copies)
+    }
+
+    /// Copies rows within the state, together with the encoder output bound to them.
+    fn copy_rows_within(&mut self, copies: &[RowCopy]) -> Result<()> {
+        self.copy_bound_rows_within(copies)
+    }
+
+    /// Empties the target history of rows, which keep their encoder output.
+    ///
+    /// Decoding can start again from the first target token of the same source.
+    fn clear_rows(&mut self, rows: &[usize]) -> Result<()> {
+        self.tensors.clear_rows(rows).map_err(Into::into)
+    }
+
+    /// Returns how much of a row's target prefix a copy can keep.
+    fn reusable_prefix(&self, row: usize, limit: usize) -> Result<usize> {
+        self.tensors.reusable_prefix(row, limit).map_err(Into::into)
+    }
+
+    /// Returns whether the target history forgets nothing.
+    fn keeps_every_prefix(&self) -> bool {
+        self.tensors.keeps_every_prefix()
+    }
+
+    /// Returns `true`: a step evaluates the formulas of the prompt path on the same caches.
+    fn decode_matches_prefill(&self) -> bool {
+        true
+    }
+
+    /// Accepts only all rows: the encoder output is bound to the whole batch.
+    fn focus_rows(&mut self, rows: Range<usize>) -> Result<()> {
+        if rows == (0..self.tensors.allocated_rows()) {
+            Ok(())
+        } else {
+            Err(Error::Cache(
+                "a T5 decode state cannot focus some of its rows".into(),
+            ))
+        }
+    }
+
+    /// Saves the target history and the encoder output bound to every row.
+    fn save(&self, path: &Path, identity: &str) -> Result<()> {
+        self.save_file(path, identity).map_err(Into::into)
+    }
+
+    /// Restores the target history and the encoder output, without encoder diagnostics.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.load_file(path, identity).map_err(Into::into)
     }
 }
 

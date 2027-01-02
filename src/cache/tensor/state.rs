@@ -10,6 +10,13 @@
 //! tensor storage and metadata together. Reset/reorder/truncate cannot cross an
 //! active transaction. These mutable execution tensors remain outside trainable
 //! model parameters, and storage dtype is explicit in each group's specification.
+//!
+//! Rows are independent sessions. The `rows` submodule forks states, copies and
+//! clears single rows, and narrows model steps to a contiguous range of rows;
+//! the `file` submodule saves states and loads them back.
+
+use core::ops::Range;
+use std::path::Path;
 
 use burn::tensor::{Int, Tensor, backend::Backend};
 
@@ -18,15 +25,20 @@ use crate::cache::lengths::LengthViolation;
 use crate::cache::state::length_error;
 use crate::cache::{CacheConfig, CacheMark, DecodeStateError, SequenceLengths, TransactionalCache};
 
+use super::focus::RowFocus;
 use super::kv::{KvCommitPlan, selection_tensor, validate_batch, validate_reorder_indices};
 use super::recurrent::RecurrentCommitPlan;
 use super::{
     KvCacheStorage, NativeKvCache, NativeKvCacheSpec, RecurrentStateCache, RecurrentStateSpec,
-    TensorCacheError, TensorCacheResult,
+    RowCopy, TensorCacheError, TensorCacheResult,
 };
 
+mod file;
+mod rows;
 mod step;
 
+pub(crate) use file::{StateDescription, host_data};
+pub(crate) use rows::{KvLayerPair, resolve_copies};
 use step::StepVersions;
 pub use step::{StepBank, TensorStepWrites, TokenAlignment};
 
@@ -449,6 +461,8 @@ pub struct TensorDecodeState<B: Backend> {
     device: B::Device,
     /// State identity and per-bank lifecycle versions that step write sets must match.
     versions: StepVersions,
+    /// Rows that steps and length accessors see; every group applies the same focus.
+    focus: RowFocus,
 }
 
 impl<B: Backend> TensorDecodeState<B> {
@@ -471,6 +485,7 @@ impl<B: Backend> TensorDecodeState<B> {
             mtp_metadata: None,
             device: device.clone(),
             versions: StepVersions::new(),
+            focus: RowFocus::all(batch_size),
         })
     }
 
@@ -486,10 +501,14 @@ impl<B: Backend> TensorDecodeState<B> {
             mtp_metadata: None,
             device: device.clone(),
             versions: StepVersions::new(),
+            focus: RowFocus::all(config.sequence_count()),
         }
     }
 
     /// Returns the main bank's logical lengths, including any active transaction.
+    ///
+    /// The metadata always describes every allocated row, also while
+    /// [`focus_rows`](Self::focus_rows) limits the other accessors.
     #[must_use]
     pub const fn metadata(&self) -> &SequenceLengths {
         &self.metadata
@@ -501,10 +520,13 @@ impl<B: Backend> TensorDecodeState<B> {
         self.metadata.config()
     }
 
-    /// Returns the fixed number of independent sequence rows.
+    /// Returns the number of independent sequence rows a step covers.
+    ///
+    /// These are all allocated rows unless [`focus_rows`](Self::focus_rows)
+    /// narrowed them.
     #[must_use]
     pub const fn batch_size(&self) -> usize {
-        self.main.batch_size()
+        self.focus.len()
     }
 
     /// Returns the maximum logical token count for every sequence.
@@ -513,10 +535,10 @@ impl<B: Backend> TensorDecodeState<B> {
         self.metadata.config().capacity()
     }
 
-    /// Returns each sequence's number of committed logical tokens.
+    /// Returns each focused sequence's number of committed logical tokens.
     #[must_use]
     pub fn lengths(&self) -> &[usize] {
-        self.metadata.lengths()
+        &self.metadata.lengths()[self.focus.range()]
     }
 
     /// Returns lengths visible to the next main-model speculative step.
@@ -526,13 +548,15 @@ impl<B: Backend> TensorDecodeState<B> {
     /// remains the architecture contract's committed cursor.
     #[must_use]
     pub fn working_lengths(&self) -> &[usize] {
-        self.metadata.working_lengths()
+        &self.metadata.working_lengths()[self.focus.range()]
     }
 
     /// Returns committed MTP lengths when the auxiliary bank is enabled.
     #[must_use]
     pub fn mtp_lengths(&self) -> Option<&[usize]> {
-        self.mtp_metadata.as_ref().map(SequenceLengths::lengths)
+        self.mtp_metadata
+            .as_ref()
+            .map(|metadata| &metadata.lengths()[self.focus.range()])
     }
 
     /// Returns MTP lengths visible to the next speculative MTP step.
@@ -540,7 +564,7 @@ impl<B: Backend> TensorDecodeState<B> {
     pub fn mtp_working_lengths(&self) -> Option<&[usize]> {
         self.mtp_metadata
             .as_ref()
-            .map(SequenceLengths::working_lengths)
+            .map(|metadata| &metadata.working_lengths()[self.focus.range()])
     }
 
     /// Borrows the main decoder cache bank.
@@ -579,9 +603,10 @@ impl<B: Backend> TensorDecodeState<B> {
     ///
     /// # Errors
     ///
-    /// Returns an error if MTP is already enabled or a transaction is active.
+    /// Returns an error if MTP is already enabled, a transaction is active, or
+    /// only some rows are focused.
     pub fn enable_mtp(&mut self) -> TensorCacheResult<&mut TensorCacheBank<B>> {
-        self.ensure_no_transaction("enable MTP")?;
+        self.ensure_whole_state("enable MTP")?;
         if self.mtp.is_some() {
             return Err(TensorCacheError::MtpAlreadyEnabled);
         }
@@ -596,10 +621,10 @@ impl<B: Backend> TensorDecodeState<B> {
     ///
     /// # Errors
     ///
-    /// Returns an error for an existing MTP bank, active transaction, different
-    /// cache config or device.
+    /// Returns an error for an existing MTP bank, active transaction, narrowed
+    /// focus, different cache config or device.
     pub fn attach_mtp(&mut self, bank: TensorCacheBank<B>) -> TensorCacheResult<()> {
-        self.ensure_no_transaction("attach MTP")?;
+        self.ensure_whole_state("attach MTP")?;
         if self.mtp.is_some() {
             return Err(TensorCacheError::MtpAlreadyEnabled);
         }
@@ -632,7 +657,9 @@ impl<B: Backend> TensorDecodeState<B> {
     ///
     /// Returns metadata errors for count, integer, or capacity overflow.
     pub fn advance(&mut self, token_counts: &[usize]) -> TensorCacheResult<()> {
-        self.metadata.advance_all(token_counts)?;
+        validate_count(self.batch_size(), token_counts.len())?;
+        self.metadata
+            .advance_all(&self.focus.spread(token_counts))?;
         self.versions.bump(StepBank::Main);
         self.sync_history_locks();
         Ok(())
@@ -648,10 +675,12 @@ impl<B: Backend> TensorDecodeState<B> {
     ///
     /// Returns an error when MTP is disabled or for count/capacity overflow.
     pub fn advance_mtp(&mut self, token_counts: &[usize]) -> TensorCacheResult<()> {
-        self.mtp_metadata
+        let metadata = self
+            .mtp_metadata
             .as_mut()
-            .ok_or(TensorCacheError::MtpNotEnabled)?
-            .advance_all(token_counts)?;
+            .ok_or(TensorCacheError::MtpNotEnabled)?;
+        validate_count(self.focus.len(), token_counts.len())?;
+        metadata.advance_all(&self.focus.spread(token_counts))?;
         self.versions.bump(StepBank::Mtp);
         self.sync_history_locks();
         Ok(())
@@ -664,11 +693,13 @@ impl<B: Backend> TensorDecodeState<B> {
     ///
     /// # Errors
     ///
-    /// Returns an error for nested transactions or a cache without staging.
+    /// Returns an error for nested transactions, a narrowed focus, or a cache
+    /// without staging.
     pub fn begin_transaction(&mut self) -> TensorCacheResult<TensorCacheMark> {
         if self.has_active_transaction() {
             return Err(TensorCacheError::TransactionAlreadyActive);
         }
+        self.ensure_whole_state("begin a transaction")?;
         self.main.validate_can_begin_staging()?;
         if let Some(mtp) = &self.mtp {
             mtp.validate_can_begin_staging()?;
@@ -846,9 +877,10 @@ impl<B: Backend> TensorDecodeState<B> {
     ///
     /// # Errors
     ///
-    /// Returns an error while a speculative transaction is active.
+    /// Returns an error while a speculative transaction is active or only some
+    /// rows are focused.
     pub fn reset(&mut self) -> TensorCacheResult<()> {
-        self.ensure_no_transaction("reset")?;
+        self.ensure_whole_state("reset")?;
         let main_next = self.metadata.plan_reset()?;
         let mtp_next = self
             .mtp_metadata
@@ -876,9 +908,10 @@ impl<B: Backend> TensorDecodeState<B> {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid indices or an active transaction.
+    /// Returns an error for invalid indices, an active transaction, or a
+    /// narrowed focus.
     pub fn reorder(&mut self, indices: &[usize]) -> TensorCacheResult<()> {
-        self.ensure_no_transaction("reorder")?;
+        self.ensure_whole_state("reorder")?;
         validate_reorder_indices(indices, self.main.batch_size())?;
         let main_next = self.metadata.plan_reorder(indices)?;
         let mtp_next = self
@@ -910,10 +943,10 @@ impl<B: Backend> TensorDecodeState<B> {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid lengths, active speculation, or an unsafe
-    /// wrapped/recurrent rewind. Validation is atomic.
+    /// Returns an error for invalid lengths, active speculation, a narrowed
+    /// focus, or an unsafe wrapped/recurrent rewind. Validation is atomic.
     pub fn truncate(&mut self, lengths: &[usize]) -> TensorCacheResult<()> {
-        self.ensure_no_transaction("truncate")?;
+        self.ensure_whole_state("truncate")?;
         validate_count(self.main.batch_size(), lengths.len())?;
         let current = self.metadata.lengths().to_vec();
         let next = self.metadata.plan_truncate(lengths)?;
@@ -935,7 +968,7 @@ impl<B: Backend> TensorDecodeState<B> {
     /// Returns an error when MTP is disabled, a transaction is active, a length
     /// extends the cursor, or a wrapped/recurrent representation cannot rewind.
     pub fn truncate_mtp(&mut self, lengths: &[usize]) -> TensorCacheResult<()> {
-        self.ensure_no_transaction("truncate MTP")?;
+        self.ensure_whole_state("truncate MTP")?;
         validate_count(self.batch_size(), lengths.len())?;
         let (Some(metadata), Some(bank)) = (self.mtp_metadata.as_mut(), self.mtp.as_mut()) else {
             return Err(TensorCacheError::MtpNotEnabled);
@@ -969,7 +1002,7 @@ impl<B: Backend> TensorDecodeState<B> {
         main_lengths: &[usize],
         mtp_lengths: &[usize],
     ) -> TensorCacheResult<()> {
-        self.ensure_no_transaction("truncate main and MTP")?;
+        self.ensure_whole_state("truncate main and MTP")?;
         validate_count(self.batch_size(), main_lengths.len())?;
         validate_count(self.batch_size(), mtp_lengths.len())?;
 
@@ -1071,6 +1104,11 @@ impl<B: Backend> TransactionalCache for TensorDecodeState<B> {
     }
 }
 
+/// Lets a model use the shared state as its own, without a wrapper.
+///
+/// Every method is that of the type, except that `decode_matches_prefill` keeps
+/// its default `false`: whether single tokens and longer inputs are computed by
+/// one formula is a property of the model, which this state does not know.
 impl<B: Backend> ArchitectureDecodeState<B> for TensorDecodeState<B> {
     /// Returns the fixed number of independently tracked cache rows.
     fn batch_size(&self) -> usize {
@@ -1105,6 +1143,61 @@ impl<B: Backend> ArchitectureDecodeState<B> for TensorDecodeState<B> {
     /// Returns the backend device shared by the session's cache allocations.
     fn device(&self) -> &B::Device {
         TensorDecodeState::device(self)
+    }
+
+    /// Returns a copy of both banks that shares their tensors until one side writes.
+    fn fork(&self) -> crate::Result<Self> {
+        TensorDecodeState::fork(self).map_err(Into::into)
+    }
+
+    /// Replaces rows by rows, or prefixes of rows, of another state of the same model.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> crate::Result<()> {
+        TensorDecodeState::copy_rows(self, source, copies).map_err(Into::into)
+    }
+
+    /// Replaces rows by other rows, or prefixes of rows, of this state.
+    fn copy_rows_within(&mut self, copies: &[RowCopy]) -> crate::Result<()> {
+        TensorDecodeState::copy_rows_within(self, copies).map_err(Into::into)
+    }
+
+    /// Empties the named rows of both banks.
+    fn clear_rows(&mut self, rows: &[usize]) -> crate::Result<()> {
+        TensorDecodeState::clear_rows(self, rows).map_err(Into::into)
+    }
+
+    /// Asks every cache group how much of a row's prefix it still holds.
+    fn reusable_prefix(&self, row: usize, limit: usize) -> crate::Result<usize> {
+        TensorDecodeState::reusable_prefix(self, row, limit).map_err(Into::into)
+    }
+
+    /// Returns whether no group forgets: no ring and no recurrent state.
+    fn keeps_every_prefix(&self) -> bool {
+        TensorDecodeState::keeps_every_prefix(self)
+    }
+
+    /// Returns the number of allocated rows, whatever the focus.
+    fn allocated_rows(&self) -> usize {
+        TensorDecodeState::allocated_rows(self)
+    }
+
+    /// Returns the allocated rows that model calls currently see.
+    fn focused_rows(&self) -> Range<usize> {
+        TensorDecodeState::focused_rows(self)
+    }
+
+    /// Narrows or widens the rows that model calls see.
+    fn focus_rows(&mut self, rows: Range<usize>) -> crate::Result<()> {
+        TensorDecodeState::focus_rows(self, rows).map_err(Into::into)
+    }
+
+    /// Saves the used part of every row of both banks.
+    fn save(&self, path: &Path, identity: &str) -> crate::Result<()> {
+        TensorDecodeState::save(self, path, identity).map_err(Into::into)
+    }
+
+    /// Replaces both banks by those of a saved state of the same geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> crate::Result<()> {
+        TensorDecodeState::load(self, path, identity).map_err(Into::into)
     }
 }
 

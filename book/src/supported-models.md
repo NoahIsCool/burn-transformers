@@ -80,4 +80,4 @@ December 25, 2026, and the test has not been repeated on an NVIDIA GPU.
 ## Not available
 
 Vision and audio, AWQ and GPTQ files, FP8 formats other than DeepSeek's, computing with the
-packed weights of a GGUF file, multi-GPU execution, and a server.
+packed weights of a GGUF file, and multi-GPU execution.

@@ -312,7 +312,8 @@ process. Locally, the same selection is:
 ```sh
 cargo test --locked --no-default-features --features std,flex,cpu,autodiff \
   --lib --test backend_parity --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss cpu -- --include-ignored --nocapture --test-threads 1 \
+  --test tiny_goldens_gpt_oss --test serving_backends \
+  cpu -- --include-ignored --nocapture --test-threads 1 \
   --skip cpu_nemotron_h_matches_flex --skip cpu_modular_causal_matches_flex \
   --skip cpu_mamba2_kernels_match_flex --skip cpu_reshaped_strided_views_match_flex
 ```
@@ -384,6 +385,55 @@ all tests passed, with relative deviations of at most `2.0e-7` for dictionaries
 by themselves and `4.9e-7` inside the model, and the formats within `1.7e-6` of
 their reference values.
 
+**Decode states on accelerators.** `src/cache/tensor/state_model_tests.rs`
+sends small decode states through random histories of steps, transactions,
+forks, row copies, clears, and reorders, and compares everything that can be
+read from them with a plain model of the contents. The numbers must be equal,
+on every backend. Flex runs these histories in every `cargo test`. The GPU
+backends and CubeCL CPU read the device for each comparison, so there the test
+is ignored by default and takes 12 histories of each of its two kinds;
+`PROPTEST_CASES` sets another number:
+
+```sh
+cargo test --locked --features metal --lib model_tests::accelerators -- --ignored --test-threads 1
+cargo test --locked --features cuda --lib model_tests::accelerators -- --ignored --test-threads 1
+```
+
+400 histories of each kind passed on CUDA (GeForce RTX 3090, driver 595.58,
+2026-12-25, in 98 s) and on CubeCL CPU (Apple M3 Max, 2026-12-24, in 177 s next
+to other work), and 100 of each kind on Metal (Apple M3 Max, 2027-01-01, in
+728 s next to other work), all with debug builds and F32. The CubeCL CPU
+selection above includes the test.
+
+**Serving on accelerators.** `tests/serving_backends.rs` runs the engine of
+`transformers::serving` on an accelerator: three tiny models (full attention, a
+sliding window, a recurrent hybrid) answer nine requests each, which share
+rows, model calls, and prompts, once with free rows beside the engine's slots
+and once without. Flex computes the scores for every prefix that was served,
+and each token must be one that these scores justify within the bounds of the
+parity suite above, for greedy, penalized, and sampled requests, the last with
+and without top-k, top-p, and min-p filters. GPUs get the weights in the memory
+order of a loaded checkpoint, because the choice of a kernel may depend on it.
+The suite also requires that an allocation that fails is noticed, which Burn
+0.21 does not report
+([docs/upstream/22](docs/upstream/22-cubecl-lost-allocations.md)). Its Flex run
+is part of `cargo test`:
+
+```sh
+cargo test --locked --features metal --test serving_backends -- --ignored --nocapture --test-threads 1
+cargo test --locked --features cuda --test serving_backends -- --ignored --nocapture --test-threads 1
+```
+
+The suite prints how many tokens were decisive, that is, how many the scores
+allowed no other token for. It passed in F32
+
+- on CUDA (GeForce RTX 3090, 2026-12-25) with 132 of 312 decisive, because this
+  GPU rounds the inputs of F32 products to TF32 and gets the wider bound; with
+  tensor cores switched off in CubeCL, all 312 were decisive;
+- on CubeCL CPU (x86-64 Linux, 2026-12-25, in nine minutes next to other work),
+  which serves with free rows only and without filters, with 155 of 156;
+- on Metal (Apple M3 Max, 2027-01-01) with all 312 decisive.
+
 **Property suites** honor `PROPTEST_CASES`; release qualification runs them
 with a larger budget:
 
@@ -394,7 +444,7 @@ PROPTEST_CASES=20000 cargo test --locked --release \
 
 **Verus.** Every harness must verify with the pinned release, and each
 harness's verified count must equal the one recorded in the
-[harness table](verus/README.md#harnesses): 26 harnesses, 3,426 verified,
+[harness table](verus/README.md#harnesses): 27 harnesses, 3,529 verified,
 0 errors. The gate checks the prover version, runs every harness
 with `--no-cheating`, compares the counts, and writes `verus.json` with the
 per-harness counts and the SHA-256 of every harness and included source.
@@ -410,18 +460,20 @@ CI runs the same gate on every push and pull request that changes `src/`,
 `verus/`, the gate, or the workflow. A proof change that alters a count must
 update the table in the same commit.
 
-**Fuzzing.** Run bounded campaigns for all seventeen targets listed in
+**Fuzzing.** Run bounded campaigns for all eighteen targets listed in
 [fuzz/README.md](fuzz/README.md): `configuration`, `index_artifacts`,
 `dictionary_files`, `masks_positions`, `cache_transactions`, `generation`,
 `experiment_interfaces`, `logits_processing`, `chat_templates`,
 `rope_parameters`, `safetensors_headers`, `fp8_matrices`, `gguf_headers`,
-`gguf_imports`, `attention_connectivity`, `modular_specs`, and `peft_adapters`.
-[fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them. `dictionary_files`,
-`fp8_matrices`, `peft_adapters`, and the two GGUF targets ran with
-AddressSanitizer on Linux. The other seven targets added or extended after v0.1
-ran without a sanitizer, because the nightly AddressSanitizer runtime deadlocks
-on macOS 27; their sanitizer requirement stays open until they run on a host
-where it works. Open findings are kept as ignored reproducers
+`gguf_imports`, `attention_connectivity`, `modular_specs`, `decode_state_files`,
+and `peft_adapters`. [fuzz/CAMPAIGNS.md](fuzz/CAMPAIGNS.md) records them.
+`dictionary_files`, `fp8_matrices`, the two GGUF targets, `cache_transactions`,
+`generation`, `logits_processing`, `decode_state_files`, and `peft_adapters` ran
+with AddressSanitizer on Linux. `chat_templates`, `rope_parameters`,
+`safetensors_headers`, `attention_connectivity`, and `modular_specs` ran without
+a sanitizer, because the nightly AddressSanitizer runtime deadlocks on macOS 27;
+their sanitizer requirement stays open until they run on a host where it works.
+Open findings are kept as ignored reproducers
 (`cargo test --manifest-path fuzz/Cargo.toml --lib -- --ignored`).
 
 ### Experimental real-checkpoint gates
@@ -802,6 +854,40 @@ acceptance record. Its `--draft` option lists every failed step in a
 `scripts/cuda/gpu.sh` lists the groups of tests, and names the fixed TF32
 tolerances and where each came from. The campaign sections say how long a run
 takes and what it needs.
+
+The HTTP server has a gate in its own package. It answers five prompts one after
+the other, then each of them three times at the same moment, and compares the
+tokens and their log probabilities. With a bundle, it also predicts the token
+after each prompt and after every beginning of the greedy continuation, all at the
+same moment, and compares them with the reference:
+
+```sh
+TRANSFORMERS_SERVER_MODEL=MODEL TRANSFORMERS_SERVER_REFERENCE_DIR=BUNDLE_DIR \
+  cargo test --release --manifest-path server/Cargo.toml --test real_model -- \
+  --ignored --nocapture --test-threads 1
+```
+
+`MODEL` is a folder, a GGUF file, or the name of a model in the Hugging Face
+cache. `--features metal` or `cuda` moves the server to the GPU, and
+`TRANSFORMERS_SERVER_OPTIONS` holds options of its command line, such as
+`--dtype f16`. Log probabilities may differ by twice
+`TRANSFORMERS_SERVER_TOLERANCE`, which is `1e-3` in F32 and must be set for half
+precision and TF32; [the test](server/tests/real_model.rs) derives this bound.
+
+SmolLM-135M (revision `1d461723eec6`) passed with 4 to 16 slots, next to other
+work, on 2026-12-25 on Linux and on 2027-01-01 on a Mac. No answer parted from
+the one given alone, and no decisive token was wrong. The largest differences of
+log probabilities were:
+
+| Weights | Backend and dtype | Tolerance | Between answers | From the reference | Decisive tokens |
+| --- | --- | --- | --- | --- | --- |
+| SafeTensors, and the same as an F32 GGUF file | Flex, F32 | `1e-3` | `1.5e-5` | `4.5e-6` | 35 of 35 |
+| Q4_K_M GGUF file | Flex, F32 | `1e-3` | `1.7e-5` | no bundle | no bundle |
+| SafeTensors | CUDA (GeForce RTX 3090), F32 with TF32 products | `1e-2` | `7.3e-3` | `2.3e-3` | 35 of 35 |
+| SafeTensors | the same GPU, F16 | `2e-2` | `1.3e-2` | `1.1e-2` | 35 of 35 |
+| Q4_K_M GGUF file | the same GPU, F16 | `2e-2` | `1.3e-2` | no bundle | no bundle |
+| SafeTensors | Metal (Apple M3 Max), F32 | `1e-3` | `1.3e-5` | `5.9e-5` | 35 of 35 |
+| SafeTensors | the same GPU, F16 | `2e-2` | `1.3e-2` | `6.2e-3` | 35 of 35 |
 
 ### Artifact-gated tokenizer and chat-template parity
 
@@ -2042,17 +2128,17 @@ substitute: the tests of Metal's packed kernels are left out of a build that als
 has `rocm`.
 
 The `guides` gate compiles every Rust block of `README.md`, `EXPERIMENTS.md`,
-`DICTIONARIES.md`, `TRAINING.md`, `V0_2_INTERFACE.md`, and the chapters in
-`book/src` as a doctest of a scratch crate that depends on this one by path, as a
-downstream user would. It skips the book's `rust,ignore` blocks, which hold only
-includes of example code, because the example builds compile that. The gate also
-fails when the book includes missing code, has a broken link within the book or
-into this repository, or has a chapter that `SUMMARY.md` does not list. It does
-not check links to other sites or to the published API reference. A fragment that
-assumes a model or an input is compiled inside the context named by a hidden
-`doctest NAME` comment above it, defined by a `doctest-context NAME` comment in
-the same guide; an unknown or unused context fails the gate. CI runs it in the
-documentation job.
+`DICTIONARIES.md`, `TRAINING.md`, `SERVING.md`, `V0_2_INTERFACE.md`, and the
+chapters in `book/src` as a doctest of a scratch crate that depends on this one
+by path, as a downstream user would. It skips the book's `rust,ignore` blocks,
+which hold only includes of example code, because the example builds compile
+that. The gate also fails when the book includes missing code, has a broken link
+within the book or into this repository, or has a chapter that `SUMMARY.md` does
+not list. It does not check links to other sites or to the published API
+reference. A fragment that assumes a model or an input is compiled inside the
+context named by a hidden `doctest NAME` comment above it, defined by a
+`doctest-context NAME` comment in the same guide; an unknown or unused context
+fails the gate. CI runs it in the documentation job.
 
 Run from this crate or use its full script path from the repository root. Install
 tools separately; the runner does not install or update them. The reviewed tool
@@ -2064,7 +2150,9 @@ Rust classifier. The archive does carry the Verus harnesses and their guide,
 because `tests/verus_harness.rs` reads them. After `cargo package` builds the
 extracted archive, the package gate runs its default `cargo test` there (in
 Cargo's normal target directory, as the verification build does), so a Rust
-test that reads a file the archive omits fails the gate. It then runs the
+test that reads a file the archive omits fails the gate. The archive's build
+files get names of their own there; otherwise a later `cargo test` in the
+checkout would run the archive's old tests. The gate then runs the
 packaged Python tests (`scripts/tests`) from the archive too, so the package
 gate needs the same Python 3.11 reference environment as the source gate's
 tooling tests; on a clean Python the nine reference-environment tests error.
@@ -2681,8 +2769,9 @@ it is useful locally but is not a substitute for that final connected audit.
   shard indexes, sparse-dictionary files, masks/positions, cache transactions,
   generation, experiment interfaces, logits processing, chat templates, RoPE
   parameters, SafeTensors headers, FP8 matrices, GGUF headers and imports,
-  attention connectivity, modular specs, and PEFT adapters. Preserve minimized
-  bugs as ordinary regression tests; finite campaigns are not exhaustive proofs.
+  attention connectivity, modular specs, decode-state files, and PEFT adapters.
+  Preserve minimized bugs as ordinary regression tests; finite campaigns are not
+  exhaustive proofs.
 - Replay authenticated Qwen and FLAN official full-vector references on their
   declared backend/precision, 32 exact stable greedy decisions, cached versus
   uncached top-1, tokenization/templates, padding, and context boundaries.

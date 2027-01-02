@@ -33,6 +33,8 @@
 //!   family whose cached attention bounds key prefixes (DeepSeek-V2, Muse
 //!   Glimmer); its per-row maps also back Qwen3.5's compact batches, which
 //!   gpt-oss and Qwen3-MoE reuse;
+//! * [`session`] forwards the row operations of a family's decode state to its
+//!   shared tensors;
 //! * [`scaling`] rounds scalar multipliers (Gemma's `sqrt(d)` embedding
 //!   scale) to an activation dtype exactly as the references' scalar tensors
 //!   are rounded, and applies `c · tanh(z / c)` logit soft caps;
@@ -85,6 +87,7 @@ pub(crate) mod recurrence_conformance;
 pub(crate) mod routed_decoder;
 pub(crate) mod rows;
 pub(crate) mod scaling;
+pub(crate) mod session;
 pub(crate) mod speculation;
 pub(crate) mod staging;
 #[cfg(test)]

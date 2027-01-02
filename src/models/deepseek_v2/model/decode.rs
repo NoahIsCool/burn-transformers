@@ -44,6 +44,11 @@
 //! about the kernels, except that scores and patterns need the plane they
 //! consist of.
 //!
+//! # Rows as sessions
+//!
+//! Copied rows take their edited keys and values along (the `session` module). A state that
+//! holds some cannot be saved to a file.
+//!
 //! # Atomicity
 //!
 //! Every input, capacity, and cursor check runs before any model work. The
@@ -53,6 +58,11 @@
 //! only slots beyond a row's length may hold the abandoned latents, which no
 //! read can reach and the next write overwrites (logical atomicity).
 
+mod session;
+
+use core::ops::Range;
+use std::path::Path;
+
 use burn::tensor::{DType, Int, Tensor, backend::Backend};
 
 use crate::{
@@ -60,7 +70,7 @@ use crate::{
     architecture::{DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel, TokenMask},
     attention::{AttentionExecutionPolicy, AttentionPrecisionMode},
     cache::{
-        CacheConfig, KvBatchReadPlan, KvBatchSegment, KvCacheStorage, NativeKvCacheSpec,
+        CacheConfig, KvBatchReadPlan, KvBatchSegment, KvCacheStorage, NativeKvCacheSpec, RowCopy,
         TensorCacheError, TensorCacheMark, TensorDecodeState, TensorStepWrites, TransactionalCache,
     },
     intervention::{AttentionPoints, Hooks, KeyAxis},
@@ -74,7 +84,9 @@ use crate::{
             block_plan::{first_uncacheable_context, rotary_contexts},
             ensure_same_device,
             patterns::{reject_nested_attentions, with_attention_patterns},
-            prepare_stateful_rows, select_hidden_with_last_columns, validate_logits_selection,
+            prepare_stateful_rows, select_hidden_with_last_columns,
+            session::forward_session_queries,
+            validate_logits_selection,
         },
     },
     operations,
@@ -412,6 +424,67 @@ impl<B: Backend> ArchitectureDecodeState<B> for DeepseekV2DecodeState<B> {
     fn device(&self) -> &B::Device {
         self.tensors.device()
     }
+
+    /// Returns an independent state that shares its cache tensors until either side writes.
+    fn fork(&self) -> Result<Self> {
+        Ok(Self {
+            tensors: self.tensors.fork()?,
+            kv_rank: self.kv_rank,
+            rope_width: self.rope_width,
+            bytes: self.bytes,
+            expanded: self.expanded.fork(),
+            last_path: self.last_path,
+        })
+    }
+
+    /// Replaces rows by rows, or prompt prefixes of rows, of another state of this model.
+    ///
+    /// Edited keys and values travel with their rows.
+    fn copy_rows(&mut self, source: &Self, copies: &[RowCopy]) -> Result<()> {
+        self.copy_edited_rows(Some(source), copies)
+    }
+
+    /// Copies rows or prefixes of rows, with their edited keys and values, within this state.
+    fn copy_rows_within(&mut self, copies: &[RowCopy]) -> Result<()> {
+        self.copy_edited_rows(None, copies)
+    }
+
+    /// Empties rows and forgets their edits.
+    fn clear_rows(&mut self, rows: &[usize]) -> Result<()> {
+        self.tensors.clear_rows(rows)?;
+        self.expanded.retain(self.tensors.working_lengths());
+        Ok(())
+    }
+
+    /// Narrows or widens the rows that model calls see.
+    fn focus_rows(&mut self, rows: Range<usize>) -> Result<()> {
+        self.focus_edited_rows(rows)
+    }
+
+    /// Returns `true`: a step evaluates the formulas of the prompt path on the same caches.
+    fn decode_matches_prefill(&self) -> bool {
+        true
+    }
+
+    /// Saves the latents, which hold everything unless a key or value is edited.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error for a state that holds an edited key or value, and the errors of
+    /// [`TensorDecodeState::save`].
+    fn save(&self, path: &Path, identity: &str) -> Result<()> {
+        self.save_latents(path, identity)
+    }
+
+    /// Restores a state saved from the same model identity and geometry.
+    fn load(&mut self, path: &Path, identity: &str) -> Result<()> {
+        self.tensors.load(path, identity)?;
+        self.expanded.clear();
+        self.last_path = None;
+        Ok(())
+    }
+
+    forward_session_queries!(tensors);
 }
 
 impl<B: Backend> TransactionalCache for DeepseekV2DecodeState<B> {

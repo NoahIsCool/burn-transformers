@@ -57,6 +57,21 @@ class DocumentationWrapperTests(unittest.TestCase):
         self.assertEqual(sources, sorted(names[:4]))
         self.assertEqual({item["path"] for item in excluded}, set(names[4:]))
 
+    def test_the_server_package_is_a_component_with_two_crate_roots(self):
+        """Its library and program are entries, and its tests only under the standards."""
+        names = ["server/src/api.rs", "server/src/lib.rs", "server/src/main.rs",
+                 "server/tests/http.rs", "server/tests/support/client.rs"]
+        completed = subprocess.CompletedProcess([], 0, stdout="\0".join(names).encode())
+        for name in names:
+            self.write(name, "//! Part.\n")
+        with mock.patch.object(AUDIT.subprocess, "run", return_value=completed):
+            sources, _ = AUDIT.discover_sources(self.root)
+            every, _ = AUDIT.discover_sources(self.root, standards=True)
+        self.assertEqual((sources, every), (names[:3], names))
+        self.assertEqual(AUDIT.default_entries(self.root, sources), names[1:3])
+        self.assertEqual(AUDIT.default_entries(self.root, every, standards=True), names[1:4])
+        self.assertEqual({AUDIT.component(name) for name in names}, {"server"})
+
     def test_unreferenced_source_is_added_as_a_conservative_production_entry(self):
         """A newly authored source cannot disappear merely because its module is unwired."""
         self.write("src/orphan_tests.rs", "fn undocumented_helper() {}\n")

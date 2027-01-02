@@ -5,7 +5,8 @@
 1. **Build with `--release`.** Nothing else on this page comes close.
 2. **Keep only the logits you need.** `LogitsSelection::Last` avoids computing the
    vocabulary for every token ([Inputs, masks, and outputs](./building-blocks/inputs.md#choosing-the-output)).
-3. **Batch.** Rows of different lengths run together in one pass.
+3. **Batch.** Rows of different lengths run together in one pass. The
+   [serving engine](./serving.md) keeps a batch full while texts of different lengths end.
 4. **Read back rarely.** On a GPU, one `into_scalar()` inside a loop can cost more
    than the computation.
 5. **Turn off what you do not use.** With `EagerFp32Softmax`, every layer computes its

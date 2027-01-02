@@ -25,6 +25,10 @@ type TestBackend = Flex<f32, i32>;
 #[path = "auto/intervention_tests.rs"]
 mod intervention_tests;
 
+/// Row operations of every family's decode state.
+#[path = "auto/session_tests.rs"]
+mod session_tests;
+
 /// Constructs a tiny validated hybrid configuration for registry tests.
 fn tiny_qwen() -> Qwen3_5TextConfig {
     Qwen3_5TextConfig {
@@ -297,7 +301,7 @@ fn assert_bounded_prefill_contract<M>(
 }
 
 /// Tiny modular decoder: RoPE attention followed by Gated DeltaNet.
-fn tiny_modular() -> crate::architecture::DecoderSpec {
+pub(crate) fn tiny_modular() -> crate::architecture::DecoderSpec {
     use crate::architecture::{
         Activation, AttentionSpec, DecoderLayerSpec, DecoderSpec, DenseFeedForwardSpec,
         FeedForwardSpec, MixerSpec, NormPlacement, NormalizationSpec, PositionEncodingSpec,
@@ -592,7 +596,7 @@ fn bounded_prefill_fixture_weights_ignore_burn_seed() {
 ///
 /// Parameters are seeded per family; the vocabularies are 32 for the hand-built
 /// configurations and 96 for the committed tiny-golden ones.
-pub(super) fn tiny_auto_causal_models(
+pub(crate) fn tiny_auto_causal_models(
     device: &RegistryDevice,
 ) -> Vec<(&'static str, AutoCausalLm<TestBackend>)> {
     let mut models = Vec::new();
@@ -660,6 +664,26 @@ pub(super) fn tiny_auto_causal_models(
         );
     }
     models
+}
+
+/// Every family allocates a state of its reported maximum and refuses a larger one.
+#[test]
+fn maximum_positions_bound_the_decode_capacity() {
+    let device = Default::default();
+    for (name, model) in tiny_auto_causal_models(&device) {
+        let maximum = model.config().maximum_positions();
+        let state = model
+            .new_decode_state_for(CacheConfig::new(1, maximum).unwrap(), &device)
+            .unwrap();
+        assert_eq!(state.capacity(), maximum, "{name}");
+        let error = model
+            .new_decode_state_for(CacheConfig::new(1, maximum + 1).unwrap(), &device)
+            .expect_err(name);
+        assert!(
+            error.to_string().contains("max_position_embeddings"),
+            "{name}: {error}"
+        );
+    }
 }
 
 /// Every model rejects a batch that disagrees with its cache before allocating.

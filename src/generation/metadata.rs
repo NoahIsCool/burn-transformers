@@ -292,7 +292,7 @@ fn can_pack_token_ids(id_dtype: DType, packed_dtype: DType, vocabulary_size: usi
 /// and concatenated with the log probabilities into one `[batch, 2]` tensor,
 /// so a decode step needs a single device-to-host synchronization. Otherwise
 /// the two vectors are read separately.
-pub(super) fn read_token_selection<B: Backend>(
+pub(crate) fn read_token_selection<B: Backend>(
     selection: TokenSelection<B>,
     vocabulary_size: usize,
 ) -> Result<(Vec<u32>, Vec<f64>)> {

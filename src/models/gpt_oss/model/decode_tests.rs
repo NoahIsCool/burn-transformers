@@ -15,7 +15,7 @@ use super::super::test_support::{
     tiny_model,
 };
 use super::*;
-use crate::{DecodeState, LogitsSelection, TokenMask};
+use crate::{DecodeState, LogitsSelection, TokenMask, cache::RowCopy};
 
 /// Absolute tolerance between cached and stateless F32 logits.
 const TOLERANCE: f32 = 2e-5;
@@ -786,6 +786,24 @@ fn stale_non_finite_bytes_beyond_a_truncated_row_are_masked() {
         !unmasked.clean_tail,
         "a step failing after its write-ahead leaves tails unclean"
     );
+}
+
+/// A fork inherits the flag with the bytes, and copied rows bring no stale bytes along.
+#[test]
+fn row_operations_keep_the_clean_tail_flag_truthful() {
+    let model = full_storage_model(31);
+    let poisoned = poisoned_state(&model);
+    let mut fork = poisoned.fork().unwrap();
+    assert!(!fork.clean_tail, "a fork shares its original's stale bytes");
+    let mut target = state(&model, 2, 8);
+    target
+        .copy_rows(&poisoned, &[RowCopy::whole(0, 1), RowCopy::prefix(1, 0, 3)])
+        .unwrap();
+    assert!(target.clean_tail, "copies leave zeros beyond every row");
+    for (name, cache) in [("fork", &mut fork), ("copy", &mut target)] {
+        let logits = decode_step(&model, cache, ints([[13], [14]]));
+        assert!(host(logits).iter().all(|value| value.is_finite()), "{name}");
+    }
 }
 
 /// A failing step changes nothing; the same state then continues exactly.

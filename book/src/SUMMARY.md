@@ -34,6 +34,7 @@
 - [Sparse dictionaries](./sparse-dictionaries.md)
 - [Comparing architectures](./comparing-architectures.md)
 - [Fine-tuning and adapters](./fine-tuning.md)
+- [Serving many requests](./serving.md)
 - [Performance and precision](./performance.md)
 - [Supported models](./supported-models.md)
 - [Troubleshooting](./troubleshooting.md)

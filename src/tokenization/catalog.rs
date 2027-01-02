@@ -406,17 +406,29 @@ fn insert_template(
     name: &str,
     template: &str,
 ) -> Result<()> {
-    if name.trim().is_empty() || template.trim().is_empty() {
-        return Err(Error::Tokenizer(
-            "chat template name and source must not be empty".into(),
-        ));
-    }
-    if templates.insert(name.into(), template.into()).is_some() {
+    if set_template(templates, name, template)?.is_some() {
         return Err(Error::Tokenizer(format!(
             "duplicate chat template name `{name}`"
         )));
     }
     Ok(())
+}
+
+/// Adds or replaces one named, non-empty chat template; returns the replaced source.
+///
+/// The templates are unchanged when the name or the source is blank, which is
+/// an error, as it is for a checkpoint's own templates.
+pub(super) fn set_template(
+    templates: &mut BTreeMap<String, String>,
+    name: &str,
+    template: &str,
+) -> Result<Option<String>> {
+    if name.trim().is_empty() || template.trim().is_empty() {
+        return Err(Error::Tokenizer(
+            "chat template name and source must not be empty".into(),
+        ));
+    }
+    Ok(templates.insert(name.into(), template.into()))
 }
 
 /// Selects the template one render uses, as Hugging Face's `get_chat_template` does.

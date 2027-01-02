@@ -48,6 +48,14 @@ pub enum Error {
         crate::cache::TensorCacheError,
     ),
 
+    /// A decode state could not be saved to or loaded from a file.
+    #[error("decode-state file error: {0}")]
+    StateFile(
+        /// Typed file failure retained for programmatic inspection.
+        #[from]
+        crate::cache::StateFileError,
+    ),
+
     /// Invalid decode-cache dimensions passed to [`crate::cache::CacheConfig`].
     ///
     /// Converted automatically, so `CacheConfig::new(batch, capacity)?` works

@@ -18,7 +18,7 @@ say() { echo "$*" >> "$SUMMARY"; }
 header() {
   local head dirty
   head=$(git -C "$SRC" rev-parse HEAD)
-  dirty=$(git -C "$SRC" status --porcelain | wc -l)
+  dirty=$(($(git -C "$SRC" status --porcelain | wc -l)))
   {
     echo "host=$(hostname) job=$JOB_ID name=$JOB_NAME args=$* start=$(date -Is)"
     echo "campaign=$CAMPAIGN commit=$head dirty_entries=$dirty"
