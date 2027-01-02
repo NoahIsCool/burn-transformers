@@ -10,6 +10,7 @@ use super::*;
 use crate::models::shared::recurrence_conformance::assert_recurrence_gradients_conform;
 use crate::{
     AutoCausalLm, LogitsSelection,
+    attention::AttentionPrecisionMode,
     models::shared::{
         mixer_host::HostDeltaNet,
         recurrence_conformance::{
@@ -323,12 +324,12 @@ fn unavailable_hybrid_points_fail_before_callbacks_run() {
     let device = Default::default();
     let model =
         Qwen3_5ForCausalLm::<TestBackend>::init(tiny_config(), &device).expect("tiny hybrid model");
-    // DeltaNet has no softmax-head context; native full attention does not
-    // advertise materialized probability matrices until eager mode is chosen.
+    // DeltaNet has no attention heads, full attention no recurrence, and block 5 does not exist.
     for unsupported in [
-        Layer::decoder(0).self_attention().head_context(),
-        Layer::decoder(1).self_attention().pattern(),
-        Layer::decoder(5).self_attention().query(),
+        Layer::decoder(0).self_attention().head_context().info(),
+        Layer::decoder(0).self_attention().pattern().info(),
+        Layer::decoder(1).recurrence().decay().info(),
+        Layer::decoder(5).self_attention().query().info(),
     ] {
         let visits = Cell::new(0);
         let mut hooks = Hooks::new();
@@ -336,43 +337,52 @@ fn unavailable_hybrid_points_fail_before_callbacks_run() {
             visits.set(visits.get() + 1);
             tensor
         });
-        hooks.capture(unsupported.clone());
+        hooks.capture_dynamic(unsupported.clone());
         let error = model
             .forward_with_hooks(input(&device), &ForwardOptions::default(), &mut hooks)
             .expect_err("unsupported point");
-        assert!(error.to_string().contains(&unsupported.info().name));
+        assert!(error.to_string().contains(&unsupported.name));
         assert_eq!(visits.get(), 0);
     }
 }
 
-/// Captured eager attention has zero future-token probabilities and preserves ordinary logits.
+/// A pattern can be captured whatever kernel is configured, gives no weight to later tokens,
+/// and leaves the logits as they are.
 #[test]
-fn eager_pattern_capture_preserves_causal_qwen_attention() {
+fn a_captured_pattern_is_causal_and_preserves_the_logits() {
     let device = Default::default();
     let mut model =
         Qwen3_5ForCausalLm::<TestBackend>::init(tiny_config(), &device).expect("tiny hybrid model");
-    model.model.layers[1]
-        .self_attn
-        .as_mut()
-        .expect("full attention")
-        .precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
     let options = ForwardOptions::default();
-    let expected = model
-        .forward(input(&device), &options)
-        .expect("eager model");
-    let mut hooks = Hooks::new();
-    let pattern = hooks.capture(Layer::decoder(1).self_attention().pattern());
-    let actual = model
-        .forward_with_hooks(input(&device), &options, &mut hooks)
-        .expect("eager attention capture");
-    assert_eq!(values(actual.logits), values(expected.logits));
-    let pattern = hooks.get(&pattern).expect("causal patterns");
-    assert_eq!(pattern.dims(), [1, 2, 3, 3]);
-    for head in values(pattern).chunks(9) {
-        assert_eq!(head[1], 0.0);
-        assert_eq!(head[2], 0.0);
-        assert_eq!(head[5], 0.0);
+    let mut patterns = Vec::new();
+    for mode in [
+        AttentionPrecisionMode::BackendDefault,
+        AttentionPrecisionMode::EagerFp32Softmax,
+    ] {
+        let attention = model.model.layers[1].self_attn.as_mut();
+        attention.expect("full attention").precision_mode = mode;
+        let expected = values(model.forward(input(&device), &options).unwrap().logits);
+        let mut hooks = Hooks::new();
+        let pattern = hooks.capture(Layer::decoder(1).self_attention().pattern());
+        let actual = model
+            .forward_with_hooks(input(&device), &options, &mut hooks)
+            .expect("attention capture");
+        let actual = values(actual.logits);
+        if mode == AttentionPrecisionMode::EagerFp32Softmax {
+            assert_eq!(actual, expected, "the capture runs the configured kernel");
+        }
+        for (actual, expected) in actual.iter().zip(&expected) {
+            assert!((actual - expected).abs() < 1e-5, "{mode:?}");
+        }
+        let pattern = hooks.get(&pattern).expect("causal patterns");
+        assert_eq!(pattern.dims(), [1, 2, 3, 3]);
+        let pattern = values(pattern);
+        for head in pattern.chunks(9) {
+            assert_eq!([head[1], head[2], head[5]], [0.0; 3]);
+        }
+        patterns.push(pattern);
     }
+    assert_eq!(patterns[0], patterns[1]);
 }
 
 /// An out-of-range vocabulary-position request clears partial captures from the failed run.

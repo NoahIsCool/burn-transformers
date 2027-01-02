@@ -5,6 +5,8 @@
 //! failing user edit at any emitted point aborts the whole pass, or the staged
 //! call, with that point's [`Error::Intervention`]. The modular custom models
 //! and the T5, GPT-2, GPT-NeoX, Llama, Gemma, and gpt-oss unit tests use them.
+//! [`assert_policies_follow_their_block`] pins that a staged run gives every block
+//! its own attention policy, wherever the run starts and ends.
 //!
 //! [`checkpoint_in_f32`] loads a published checkpoint for the ignored tests that
 //! compare its layers with an F64 evaluation of the equations.
@@ -17,6 +19,7 @@
 //! two paths through the same model, but not for tests whose assertions need
 //! particular weights, such as a random drafter that must accept some drafts.
 
+use core::ops::Range;
 use std::{any::Any, collections::HashMap};
 
 use burn::{
@@ -29,6 +32,7 @@ use crate::{
     AutoCausalLm, AutoLoadOptions, CausalLmInput, Error, Result,
     architecture::{StagedModel, TokenMask},
     checkpoint::{DTypePolicy, LoadOptions, TensorDType},
+    experiment::{AttentionPolicy, HiddenState},
     intervention::{Hooks, Point, PointInfo},
 };
 
@@ -258,6 +262,45 @@ pub(crate) fn assert_staged_edit_failures_propagate<B: Backend, M: StagedModel<B
     assert_edit_failures_propagate(&final_norm, |hooks| {
         model.normalize_with_hooks(ran.clone(), hooks)
     });
+}
+
+/// Asserts that the attention policy of one block acts there, wherever a run is split.
+///
+/// Block by block, one policy lets every token attend to later ones too. The states after
+/// the blocks in front of it must stay as they are, the others must change, and a run in
+/// two calls must give the states of one call. Everything is compared bit for bit. Every
+/// block needs an attention, and the text two tokens or more.
+pub(crate) fn assert_policies_follow_their_block<B: Backend, M: StagedModel<B>>(
+    model: &M,
+    input: &CausalLmInput<B>,
+) {
+    let depth = model.num_layers();
+    let run = |state: &HiddenState<B>, blocks: Range<usize>| {
+        model
+            .run_layers(state.clone(), blocks)
+            .expect("unhooked blocks")
+    };
+    let start = model.embed(input.clone()).expect("unhooked embedding");
+    for target in 0..depth {
+        let mut altered = start.clone();
+        altered.context = altered
+            .context
+            .with_layer_attention(model.layer(target), AttentionPolicy::bidirectional());
+        let whole = run(&altered, 0..depth).hidden.into_data();
+        for split in 1..=depth {
+            let state = run(&altered, 0..split);
+            let kept = state.hidden.to_data() == run(&start, 0..split).hidden.into_data();
+            assert_eq!(
+                kept,
+                split <= target,
+                "block {target}, after {split} blocks"
+            );
+            if split < depth {
+                let rest = run(&state, split..depth).hidden.into_data();
+                assert!(rest == whole, "block {target}, in two calls at {split}");
+            }
+        }
+    }
 }
 
 /// Replaces every non-constant float parameter with values drawn from `seed` alone.

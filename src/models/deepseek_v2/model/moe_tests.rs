@@ -654,6 +654,17 @@ fn global_auxiliary_loss_is_not_scaled_by_top_k() {
     );
 }
 
+/// Describes the choice of `experts` by the scores `logits`.
+fn routes(
+    logits: &Tensor<TestBackend, 3>,
+    experts: &Tensor<TestBackend, 3, Int>,
+) -> Routes<TestBackend> {
+    Routes {
+        logits: logits.clone(),
+        experts: experts.clone(),
+    }
+}
+
 /// Diagnostics scale the loss by `aux_loss_alpha` and keep logits unchanged.
 #[test]
 fn router_diagnostics_apply_alpha_and_requested_outputs() {
@@ -665,14 +676,19 @@ fn router_diagnostics_apply_alpha_and_requested_outputs() {
         auxiliary_losses: true,
         ..ForwardOptions::default()
     };
-    let diagnostics =
-        router_diagnostics(router.clone(), ids.clone(), None, &options, &config).unwrap();
+    let diagnostics = router_diagnostics(routes(&router, &ids), None, &options, &config).unwrap();
     assert_loss(
         scalar(diagnostics.load_balancing_loss.unwrap()),
         goldens::AUX_ROW0 * config.aux_loss_alpha as f32,
     );
     assert_eq!(diagnostics.logits.unwrap().dims(), [1, 6, 8]);
-    let quiet = router_diagnostics(router, ids, None, &ForwardOptions::default(), &config).unwrap();
+    let quiet = router_diagnostics(
+        routes(&router, &ids),
+        None,
+        &ForwardOptions::default(),
+        &config,
+    )
+    .unwrap();
     assert!(quiet.logits.is_none() && quiet.load_balancing_loss.is_none());
 }
 
@@ -986,8 +1002,7 @@ fn sigmoid_router_diagnostics_use_the_sigmoid_balance_loss() {
         auxiliary_losses: true,
         ..ForwardOptions::default()
     };
-    let diagnostics =
-        router_diagnostics(router.clone(), ids.clone(), None, &options, &config).unwrap();
+    let diagnostics = router_diagnostics(routes(&router, &ids), None, &options, &config).unwrap();
     assert!(diagnostics.logits.is_none());
     let unscaled = scalar(
         auxiliary_loss(

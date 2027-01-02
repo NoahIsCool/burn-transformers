@@ -128,8 +128,9 @@ fn main() -> std::result::Result<(), Box<dyn StdError>> {
 
 /// Explains why the model prefers one answer, and prints the strongest parts of each step.
 ///
-/// The bounds name no family. The model only has to list the points of single heads, as
-/// the Llama family, Gemma, and composed models do.
+/// The bounds name no family. The model has to list the points of single heads, as
+/// [`HookedModel::activation_points`] tells, and needs a dense MLP in every block: the
+/// strongest one is split into its neurons.
 ///
 /// Two options of composed models are not covered. The bias of a LayerNorm after the
 /// attention is no part here, so the sum fails, and the split by source token ignores an

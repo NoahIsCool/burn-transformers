@@ -7,6 +7,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import re
 import subprocess
 import sys
@@ -177,11 +178,40 @@ class GgufModelGoldenTests(unittest.TestCase):
         """A checkout at another commit stops before anything is imported."""
 
         with tempfile.TemporaryDirectory() as directory:
-            git = ["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@localhost"]
-            subprocess.run([*git, "init", "--quiet"], check=True)
-            subprocess.run([*git, "commit", "--quiet", "--allow-empty", "-m", "empty"], check=True)
-            with self.assertRaisesRegex(SystemExit, "expected"):
-                GENERATOR.require_commit(Path(directory))
+            checkout, other = Path(directory) / "checkout", Path(directory) / "other"
+            commit = new_repository(checkout)
+            new_repository(other)
+            with self.assertRaisesRegex(SystemExit, f"is at {commit}, expected"):
+                GENERATOR.require_commit(checkout)
+            # A test run may inherit the variables that name somebody's repository.
+            with mock.patch.dict(os.environ, {"GIT_DIR": str(other / ".git")}):
+                before = new_repository(other)
+                with self.assertRaisesRegex(SystemExit, f"is at {commit}, expected"):
+                    GENERATOR.require_commit(checkout)
+                new_repository(Path(directory) / "third")
+            self.assertEqual(new_repository(other, commits=0), before)
+
+
+def new_repository(folder: Path, commits: int = 1) -> str:
+    """Create a repository in `folder`, or extend it, by empty commits, and return its newest commit.
+
+    Ignores inherited Git variables: with a GIT_DIR, the commits would go into that repository.
+    """
+
+    folder.mkdir(exist_ok=True)
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    environment |= {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull}
+
+    def git(*arguments: str) -> str:
+        """Return the output of a Git command in the folder."""
+
+        command = ["git", "-C", str(folder), "-c", "user.name=t", "-c", "user.email=t@localhost", *arguments]
+        return subprocess.run(command, check=True, capture_output=True, text=True, env=environment).stdout.strip()
+
+    git("init", "--quiet")
+    for number in range(commits):
+        git("commit", "--quiet", "--allow-empty", "-m", f"empty {number}")
+    return git("rev-parse", "HEAD")
 
 
 if __name__ == "__main__":

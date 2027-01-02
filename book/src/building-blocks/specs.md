@@ -78,8 +78,8 @@ mind, because [hooks](./hooks.md) see more of some mixers than of others:
 | `Attention` | Multi-head, grouped-query, or multi-query attention, depending on `key_value_heads` | What each head reads and adds, queries, keys, values, scores, patterns, and head results |
 | `SlidingAttention` | The same, limited to the most recent tokens | The same |
 | `AttentionWithOptions` | All attention options: local chunks, score caps, attention sinks, biases, gates | The same |
-| `Mla` | Multi-head latent attention, as in DeepSeek | Queries, keys, values, scores, patterns, head results, and the compressed states |
-| `DifferentialAttention` | The difference of two attention patterns | Nothing |
+| `Mla` | Multi-head latent attention, as in DeepSeek | The same as for `Attention`, and the compressed states |
+| `DifferentialAttention` | The difference of two attention patterns | The same as for `Attention`, with the scores and the pattern of both maps |
 | `DeltaNet` | Gated DeltaNet, a linear-attention recurrence | What each token [writes, keeps, and reads](./points.md#inside-recurrent-layers) |
 | `Mamba2` | A Mamba-2 state-space layer | The same as for `DeltaNet`, with other names for some steps |
 

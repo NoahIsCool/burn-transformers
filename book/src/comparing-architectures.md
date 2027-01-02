@@ -51,7 +51,7 @@ differential          41408   3.58   3.43   3.37   2.83   2.52   2.15
   and that gives away some order.
 - **Latent attention** learns the same thing with fewer parameters and more steps.
 - **Differential attention** was still improving when training stopped. Hooks see
-  only its input and output, so you cannot look at its pattern as you did before
+  both of its patterns, one for each head of a pair
   ([what hooks can see](./building-blocks/specs.md#sequence-mixers)).
 
 ## What you may conclude

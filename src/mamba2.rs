@@ -126,7 +126,7 @@ use crate::{
         softplus,
     },
     division::ceil_div_usize,
-    intervention::{Hooks, PointInfo, RecurrenceHooks, RecurrencePoints, show_recurrence},
+    intervention::{Axis, Hooks, PointInfo, RecurrenceHooks, RecurrencePoints, show_recurrence},
     layout, operations,
     projection::Projection,
 };
@@ -690,17 +690,24 @@ impl<B: Backend> Mamba2<B> {
     /// [`value`](RecurrencePoints::value), [`write`](RecurrencePoints::write),
     /// [`read`](RecurrencePoints::read), [`time_step`](RecurrencePoints::time_step),
     /// [`decay`](RecurrencePoints::decay), [`head_output`](RecurrencePoints::head_output), and
-    /// [`output_gate`](RecurrencePoints::output_gate).
+    /// [`output_gate`](RecurrencePoints::output_gate). Each states its heads, which are the
+    /// groups for `write` and `read`, and, except for the step and the decay, its channels.
     #[must_use]
     pub fn activation_points(&self, points: RecurrencePoints) -> Vec<PointInfo> {
+        let sized = |point: PointInfo, [heads, channels]: [usize; 2]| {
+            let point = point.with_size(Axis::Head, heads);
+            point.with_size(Axis::Channel, channels)
+        };
+        let heads = [self.num_heads, self.head_dim];
+        let groups = [self.groups, self.state_size];
         vec![
-            points.value().info(),
-            points.write().info(),
-            points.read().info(),
-            points.time_step().info(),
-            points.decay().info(),
-            points.head_output().info(),
-            points.output_gate().info(),
+            sized(points.value().info(), heads),
+            sized(points.write().info(), groups),
+            sized(points.read().info(), groups),
+            sized(points.time_step().info(), heads),
+            sized(points.decay().info(), heads),
+            sized(points.head_output().info(), heads),
+            sized(points.output_gate().info(), heads),
         ]
     }
 

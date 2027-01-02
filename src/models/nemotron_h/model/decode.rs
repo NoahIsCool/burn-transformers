@@ -44,6 +44,27 @@
 //! overwrites. Fully masked decode rows are exact no-ops; fully masked
 //! prefill rows are rejected.
 //!
+//! # Hooks
+//!
+//! A cached pass runs the block of a complete pass (`block.rs`); only the mixers
+//! find their history elsewhere. It therefore emits the same points, and hooks
+//! address them as the caller knows them: tokens by input column and keys by
+//! cache position. Actions run on the pass's own tokens before the pass records
+//! them, so later passes read the keys, the values, and the recurrent state
+//! that the actions left behind. A failing action abandons the pass like any
+//! other error.
+//!
+//! A consumer's layer may run in the place of a mixer. The pass then records
+//! zero keys and values for that block, which nothing reads, or leaves its
+//! recurrent state as it is. The multi-token-prediction cache and the
+//! speculative decoder run no hooks and no added layers.
+//!
+//! A sequence of cached passes shows what one complete pass shows wherever the
+//! reference computes the same in both. It does not in two cases, with and
+//! without hooks: its chunk scan raises a learned `dt` to `time_step_min` at
+//! least, which its one-token update does not, and its convolution reads
+//! padding between two tokens of a complete pass, which a cache does not hold.
+//!
 //! # Speculative transactions
 //!
 //! Inside a transaction the same pass stages its writes. The attention cache
@@ -63,29 +84,37 @@ use burn::tensor::{DType, Int, Tensor, TensorData, backend::Backend};
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions,
     LogitsSelection, Result,
-    architecture::{DecodeState as ArchitectureDecodeState, RouterDiagnostics},
+    architecture::{
+        DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel, RouterDiagnostics,
+    },
     attention::GroupedQueryAttention,
     cache::{
         CacheConfig, DecodeStateError, KvBatchReadPlan, KvCacheStorage, NativeKvCacheSpec,
         RecurrentStateSpec, TensorCacheError, TensorCacheMark, TensorDecodeState, TensorStepWrites,
     },
-    mamba2::Mamba2Row,
+    intervention::{Hooks, KeyAxis, Layer, Stack},
+    layout::insert_axis,
+    mamba2::{Mamba2Row, Mamba2Snapshots},
     models::shared::{
-        EmptyRows, StatefulContract, StatefulRows, ensure_same_device, prepare_stateful_rows,
-        select_hidden_with_last_columns, validate_logits_selection,
+        EmptyRows, StatefulContract, StatefulRows, ensure_same_device,
+        hooked::normalize_final,
+        patterns::{reject_nested_attentions, with_attention_patterns},
+        prepare_stateful_rows, select_hidden_with_last_columns, validate_logits_selection,
     },
-    projection::rows::RowMap,
+    operations,
 };
 
 use super::batch::CompactBatch;
+use super::block::{Mixers, RouterLog};
 use super::mamba2::{NemotronMamba2, NemotronMamba2State};
 use super::plan::{
-    MambaStep, TransactionalMamba, active_window, all_equal, convolution_channels, exceeds_limit,
-    longest_end, mamba_step, mtp_lengths_after_truncate, plan_cache_slots, transactional_mamba,
+    CacheKind, MambaStep, TransactionalMamba, active_window, all_equal, convolution_channels,
+    exceeds_limit, longest_end, mamba_step, mtp_lengths_after_truncate, plan_cache_slots,
+    transactional_mamba,
 };
 use super::{
-    BlockMixer, INPUT_NAMES, NemotronHBlockType, NemotronHFlatMoeOutput, NemotronHForCausalLm,
-    NemotronMamba2Mode, nemotron_load_balancing_loss,
+    INPUT_NAMES, NemotronHForCausalLm, NemotronHModel, NemotronHMoe, NemotronMamba2Mode,
+    nemotron_load_balancing_loss,
 };
 
 /// Owner named when an input tensor is on another device than the cache.
@@ -445,45 +474,45 @@ thread_local! {
     pub(super) static CACHED_PASSES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
 }
 
-/// Activations a cached pass keeps besides the final normalized states.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct Retain {
-    /// Embedding, every block output, and the final normalized states.
-    pub(super) hidden_states: bool,
-    /// Packed router outputs of every MoE block.
-    pub(super) routers: bool,
-}
-
 /// Compact result of one cached backbone pass.
 pub(super) struct CachedPass<B: Backend> {
     /// Final normalized states `[B, N, hidden]`; padded slots are unspecified.
     pub(super) hidden: Tensor<B, 3>,
     /// Requested embedding, post-block, and final states, compact `[B, N, hidden]`.
     pub(super) hidden_states: Vec<Tensor<B, 3>>,
-    /// Requested router outputs over the `T` packed valid tokens, in MoE block order.
-    pub(super) routers: Vec<NemotronHFlatMoeOutput<B>>,
+    /// What the caller asked for about the routers, in MoE block order.
+    pub(super) routers: Vec<RouterDiagnostics<B>>,
 }
 
-/// Per-call constants shared by every block of a cached pass.
-struct PassContext<'a, B: Backend> {
-    /// Compact layout of the call.
-    batch: &'a CompactBatch<B>,
-    /// Working length `W_b` of every row before this call.
-    baselines: Vec<usize>,
-    /// Mamba-2 row plans in ordinary execution.
-    mamba_rows: Vec<Mamba2Row>,
-    /// Recurrent staging policy inside a transaction; `None` outside one.
-    transactional: Option<TransactionalMamba>,
-    /// Batched KV read plan through this step, when the model has attention.
-    kv_plan: Option<KvBatchReadPlan<B>>,
-    /// Absolute query positions `[B, N]` (padding repeats a row's last), when exclusions are needed.
-    query_positions: Option<Tensor<B, 2, Int>>,
-    /// Sliding window that can exclude a key in this call, if any.
-    window: Option<NonZeroUsize>,
+impl<B: Backend> HookedCausalLanguageModel<B> for NemotronHForCausalLm<B> {
+    /// Runs [`CausalLanguageModel::prefill`] as one hook pass.
+    fn prefill_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.hooked_forward(input, state, options, StatefulPhase::Prefill, hooks)
+    }
+
+    /// Runs [`CausalLanguageModel::decode`] as one hook pass.
+    fn decode_with_hooks(
+        &self,
+        input: DecodeInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.hooked_forward(input.into(), state, options, StatefulPhase::Decode, hooks)
+    }
 }
 
 impl<B: Backend> NemotronHForCausalLm<B> {
     /// Evaluates a stateful call in one batched pass and atomically publishes its cache writes.
+    ///
+    /// `options.attentions` captures the pattern of every attention block over the cache
+    /// positions of the longest row.
     fn forward_with_decode_state(
         &self,
         input: CausalLmInput<B>,
@@ -491,27 +520,88 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         options: &ForwardOptions,
         phase: StatefulPhase,
     ) -> Result<CausalLmOutput<B>> {
-        if options.attentions {
-            return Err(Error::BackendCapability(
-                "Nemotron-H cached attention capture is unavailable".into(),
-            ));
+        if !options.attentions {
+            let rows = self.check_call(&input, state, options, phase)?;
+            return self.append_rows(input, &rows, state, options, &mut Hooks::new());
         }
+        let patterns = self.model.attention_patterns()?;
+        let rows = self.check_call(&input, state, options, phase)?;
+        if rows.is_inactive() {
+            let device = state.tensors.device();
+            let mut output = self.inactive_output(&rows, options, device)?;
+            output.attentions = self.inactive_attentions(&rows, &state.tensors);
+            return Ok(output);
+        }
+        with_attention_patterns(patterns, options, |options, hooks| {
+            self.append_rows(input, &rows, state, options, hooks)
+        })
+    }
+
+    /// Evaluates one stateful call as a pass of `hooks`.
+    ///
+    /// The pass belongs to the sequence that `hooks` is processing, if any, and is a
+    /// scope of its own otherwise. The columns of a call in which no row has a token
+    /// count as skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the plain call, hook registration errors, a capability
+    /// error for `options.attentions`, and callback errors; all leave the state as it was.
+    fn hooked_forward(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut NemotronHDecodeState<B>,
+        options: &ForwardOptions,
+        phase: StatefulPhase,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        hooks.discard_results();
+        reject_nested_attentions(options)?;
+        let rows = self.check_call(&input, state, options, phase)?;
+        self.append_rows(input, &rows, state, options, hooks)
+    }
+
+    /// Validates one call against the model, the state, and the options.
+    fn check_call(
+        &self,
+        input: &CausalLmInput<B>,
+        state: &NemotronHDecodeState<B>,
+        options: &ForwardOptions,
+        phase: StatefulPhase,
+    ) -> Result<StatefulRows> {
         state.validate_for_model(self)?;
-        let prepared = prepare_stateful_input(self, &input, state, phase)?;
-        validate_logits_selection(&options.logits, prepared.sequence)?;
-        let device = input.token_ids.device();
-        let batch = CompactBatch::new(&prepared.valid_indices, prepared.sequence, &device)?;
-        let retain = Retain {
-            hidden_states: options.hidden_states,
-            routers: options.router_logits || options.auxiliary_losses,
-        };
-        if batch.width() == 0 {
+        let rows = prepare_stateful_input(self, input, state, phase)?;
+        validate_logits_selection(&options.logits, rows.sequence)?;
+        Ok(rows)
+    }
+
+    /// Appends validated rows to the cache in one pass of `hooks` and publishes the step.
+    fn append_rows(
+        &self,
+        input: CausalLmInput<B>,
+        rows: &StatefulRows,
+        state: &mut NemotronHDecodeState<B>,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        let device = state.tensors.device().clone();
+        if rows.is_inactive() {
             // Every row is finished: no model work and no cache change.
-            return self.inactive_output(&prepared, options, &device);
+            hooks.skip_columns(rows.sequence)?;
+            return self.inactive_output(rows, options, &device);
         }
+        let batch = CompactBatch::new(&rows.valid_indices, rows.sequence, &device)?;
         let tokens = batch.compact_tokens(input.token_ids)?;
-        let (pass, step) = self.cached_pass(tokens, &batch, state, retain)?;
-        let output = self.stateful_output(pass, &batch, &prepared, options)?;
+        let lengths = state.tensors.working_lengths().to_vec();
+        let (output, step) = hooks.run_pass(
+            || self.activation_points(),
+            || batch.pass_layout(&rows.valid_indices, &lengths),
+            |hooks| {
+                let (pass, step) =
+                    self.cached_pass(tokens, &batch, &mut state.tensors, options, hooks)?;
+                Ok((self.stateful_output(pass, &batch, rows, options)?, step))
+            },
+        )?;
         state.tensors.publish_step(step)?;
         Ok(output)
     }
@@ -564,7 +654,13 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         let batch = CompactBatch::new(&[(0..tokens.len()).collect()], tokens.len(), &device)?;
         let values = tokens.iter().map(|&token| i64::from(token)).collect();
         let token_ids = Tensor::from_data(TensorData::new(values, [1, tokens.len()]), &device);
-        let (pass, step) = self.cached_pass(token_ids, &batch, state, Retain::default())?;
+        let (pass, step) = self.cached_pass(
+            token_ids,
+            &batch,
+            &mut state.tensors,
+            &ForwardOptions::default(),
+            &mut Hooks::new(),
+        )?;
         let logits = self
             .project_logits(pass.hidden.clone())?
             .squeeze_dim::<2>(0);
@@ -574,108 +670,41 @@ impl<B: Backend> NemotronHForCausalLm<B> {
 
     /// Runs the backbone over a compact batch and records its cache writes in one step.
     ///
-    /// The returned step is not yet published: callers publish it once every
+    /// Emits [`Self::activation_points`] and keeps what `options` name beside the final
+    /// states. The returned step is not yet published: callers publish it once every
     /// fallible output computation has succeeded. Attention keys are already
     /// written ahead into unreachable slots (see the module documentation).
     pub(super) fn cached_pass(
         &self,
         tokens: Tensor<B, 2, Int>,
         batch: &CompactBatch<B>,
-        state: &mut NemotronHDecodeState<B>,
-        retain: Retain,
+        tensors: &mut TensorDecodeState<B>,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<(CachedPass<B>, TensorStepWrites<B>)> {
         #[cfg(test)]
         CACHED_PASSES.with(|passes| passes.set(passes.get() + 1));
-        let counts = batch.counts().to_vec();
-        let baselines = state.tensors.working_lengths().to_vec();
-        let transactional = if state.tensors.has_active_transaction() {
-            Some(transactional_mamba(&counts, &baselines).map_err(|row| {
-                Error::Cache(format!(
-                    "Nemotron-H row {row} must be prefilled before a multi-token speculative step"
-                ))
-            })?)
-        } else {
-            None
-        };
-        let mut step = state.tensors.step(&counts)?;
-        // Attention and Mamba-2 blocks address separate compact caches.
-        let caches = plan_cache_slots(&self.model.cache_kinds());
-        let has_attention = caches.attention > 0;
-        let kv_plan = has_attention
-            .then(|| state.tensors.kv_read_plan_through(&step, KV_GROUP))
-            .transpose()?;
-        // A window wider than every row's history can exclude nothing. Only
-        // the experiment's explicit window applies; the reference ignores the
-        // serialized `sliding_window`.
-        let window = active_window(
-            self.config().attention_window,
-            longest_end(&baselines, &counts),
-        )
-        .and_then(NonZeroUsize::new);
-        let uniform = batch.plan().is_dense() && all_equal(&baselines) && window.is_none();
-        let query_positions = (has_attention && !uniform)
-            .then(|| batch.query_positions(&baselines))
-            .transpose()?;
-        let context = PassContext {
-            batch,
-            mamba_rows: counts
-                .iter()
-                .zip(&baselines)
-                .map(|(&tokens, &baseline)| Mamba2Row {
-                    tokens,
-                    mode: match mamba_step(tokens, baseline) {
-                        MambaStep::Recurrent => NemotronMamba2Mode::Recurrent,
-                        MambaStep::Chunked => NemotronMamba2Mode::ChunkedPrefill,
-                    },
-                })
-                .collect(),
-            baselines,
-            transactional,
-            kv_plan,
-            query_positions,
-            window,
-        };
-
-        let mut hidden = self.model.embed_tokens.forward(tokens);
-        let mut hidden_states = Vec::with_capacity(if retain.hidden_states {
-            self.model.layers.len() + 2
+        let model = &self.model;
+        let mut mixers = CachedMixers::new(model, tensors, batch, options)?;
+        let hidden = model.embed_tokens.forward(tokens);
+        let mut hidden = hooks.apply(Stack::Decoder.embedding(), hidden)?;
+        let mut hidden_states = Vec::with_capacity(if options.hidden_states {
+            model.layers.len() + 2
         } else {
             0
         });
-        if retain.hidden_states {
+        if options.hidden_states {
             hidden_states.push(hidden.clone());
         }
-        let mut routers = Vec::new();
-        for (layer, &slot) in self.model.layers.iter().zip(&caches.slots) {
-            let residual = hidden.clone();
-            let normalized = layer.norm.forward(hidden);
-            let mixed = match layer.mixer()? {
-                BlockMixer::Mamba2(mixer) => {
-                    cached_mamba(mixer, normalized, slot, state, &mut step, &context)?
-                }
-                BlockMixer::Attention(attention) => {
-                    cached_attention(attention, normalized, slot, state, &mut step, &context)?
-                }
-                BlockMixer::Mlp(mlp) => mlp.forward(normalized)?,
-                BlockMixer::Moe(moe) => {
-                    let rows = moe
-                        .has_row_weights()
-                        .then(|| RowMap::packed(batch.counts(), &normalized.device()));
-                    let routed = moe.forward_tokens(batch.pack(normalized)?, rows.as_ref())?;
-                    let mixed = batch.unpack(routed.hidden_state.clone())?;
-                    if retain.routers {
-                        routers.push(routed);
-                    }
-                    mixed
-                }
-            };
-            hidden = residual + mixed;
-            if retain.hidden_states {
+        for (index, block) in model.layers.iter().enumerate() {
+            hidden = block.run(hidden, index, &mut mixers, hooks)?;
+            if options.hidden_states {
                 hidden_states.push(hidden.clone());
             }
         }
-        hidden = self.model.norm.forward(hidden);
-        if retain.hidden_states {
+        let (step, routers) = mixers.finish()?;
+        hidden = normalize_final(&model.norm, hidden, hooks)?;
+        if options.hidden_states {
             hidden_states.push(hidden.clone());
         }
         Ok((
@@ -717,38 +746,12 @@ impl<B: Backend> NemotronHForCausalLm<B> {
             .into_iter()
             .map(|hidden| batch.to_rectangular(hidden))
             .collect::<Result<Vec<_>>>()?;
-        let routers = pass
-            .routers
-            .into_iter()
-            .map(|routed| {
-                let experts_per_token = routed.selected_experts.dims()[1];
-                let loss = options
-                    .auxiliary_losses
-                    .then(|| {
-                        nemotron_load_balancing_loss(
-                            routed.router_logits.clone().unsqueeze_dim(0),
-                            experts_per_token,
-                            None,
-                        )
-                    })
-                    .transpose()?;
-                let logits = options
-                    .router_logits
-                    .then(|| batch.to_rectangular(batch.unpack(routed.router_logits)?))
-                    .transpose()?;
-                Ok(RouterDiagnostics {
-                    logits,
-                    load_balancing_loss: loss,
-                    z_loss: None,
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
         Ok(CausalLmOutput {
             logits,
             final_hidden_state: rectangular.filter(|_| options.hidden_states),
             hidden_states,
             attentions: Vec::new(),
-            routers,
+            routers: pass.routers,
             load_balancing_loss: None,
         })
     }
@@ -780,139 +783,394 @@ impl<B: Backend> NemotronHForCausalLm<B> {
         } else {
             0
         };
-        let moe_blocks = if options.router_logits || options.auxiliary_losses {
-            self.model.count_blocks(NemotronHBlockType::Moe)
-        } else {
-            0
-        };
-        let routers = (0..moe_blocks)
-            .map(|_| RouterDiagnostics {
-                logits: options.router_logits.then(|| {
-                    Tensor::zeros(
-                        [prepared.batch, prepared.sequence, config.n_routed_experts],
-                        (device, DType::F32),
-                    )
-                }),
-                load_balancing_loss: options
-                    .auxiliary_losses
-                    .then(|| Tensor::zeros([1], (device, DType::F32))),
-                z_loss: None,
-            })
-            .collect();
+        let mut routers = RouterLog::new(options, &self.model.layers);
+        for index in 0..self.model.layers.len() {
+            let shape = [prepared.batch, prepared.sequence, config.n_routed_experts];
+            routers.record(
+                index,
+                || Ok(Tensor::zeros(shape, (device, DType::F32))),
+                || Ok(Tensor::zeros([1], (device, DType::F32))),
+            )?;
+        }
         Ok(CausalLmOutput {
             logits,
             final_hidden_state: options.hidden_states.then(|| hidden.clone()),
             hidden_states: vec![hidden; blocks],
             attentions: Vec::new(),
-            routers,
+            routers: routers.into_diagnostics(),
             load_balancing_loss: None,
         })
     }
+
+    /// Returns the zero attention probabilities of a call in which no row appends a token.
+    ///
+    /// Every attention block gets `[batch, head, token, position]`, as in any other call,
+    /// over the cache positions of the longest row.
+    fn inactive_attentions(
+        &self,
+        rows: &StatefulRows,
+        tensors: &TensorDecodeState<B>,
+    ) -> Vec<Tensor<B, 4>> {
+        let positions = tensors.working_lengths().iter().copied().max().unwrap_or(0);
+        let dtype = self.model.embed_tokens.weight.val().dtype();
+        let blocks = self.model.layers.iter();
+        blocks
+            .filter_map(|block| block.attention.as_ref())
+            .map(|attention| {
+                let shape = [rows.batch, attention.query_heads, rows.sequence, positions];
+                operations::zeros(shape, (tensors.device(), dtype))
+            })
+            .collect()
+    }
 }
 
-/// Advances one Mamba-2 block for every row and records its new state in `step`.
-///
-/// Outside a transaction (and for single-token transactional steps) each row
-/// runs its reference mode and the terminal states are recorded for the whole
-/// batch; inactive rows keep their state. A multi-token transactional step
-/// runs the recurrent update for every row and records the state after each
-/// token, so any accepted prefix can be committed.
-fn cached_mamba<B: Backend>(
-    mixer: &NemotronMamba2<B>,
-    normalized: Tensor<B, 3>,
-    layer: usize,
-    state: &NemotronHDecodeState<B>,
-    step: &mut TensorStepWrites<B>,
-    context: &PassContext<'_, B>,
-) -> Result<Tensor<B, 3>> {
-    let read = state
-        .tensors
-        .main()
-        .recurrent(RECURRENT_GROUP)?
-        .read_working_batch(layer)?;
-    let current = NemotronMamba2State {
-        recurrent: read.matrix().clone(),
-        convolution: read.convolution().clone(),
-    };
-    if context.transactional != Some(TransactionalMamba::Snapshots) {
-        let (mixed, next) = mixer.forward_rows(normalized, &context.mamba_rows, &current)?;
-        step.push_recurrent_batch(RECURRENT_GROUP, layer, next.recurrent, next.convolution);
-        return Ok(mixed);
+/// How the Mamba-2 blocks of one pass evolve and record their state.
+enum MambaPass {
+    /// Run every row in its reference mode and record the state after its last token.
+    ///
+    /// Rows without a token keep their state.
+    Terminal(
+        /// Tokens and kernel of every row.
+        Vec<Mamba2Row>,
+    ),
+    /// Run the reference update once per token and record the state after each of them, so
+    /// that any accepted prefix of a proposal can be committed.
+    Snapshots,
+}
+
+impl MambaPass {
+    /// Plans a pass that appends `counts` tokens to rows that hold `baselines` tokens.
+    ///
+    /// `staged` says whether the pass runs inside a transaction.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error for a proposal of several tokens to a row without history.
+    fn new(counts: &[usize], baselines: &[usize], staged: bool) -> Result<Self> {
+        if staged {
+            let policy = transactional_mamba(counts, baselines).map_err(|row| {
+                Error::Cache(format!(
+                    "Nemotron-H row {row} must be prefilled before a multi-token speculative step"
+                ))
+            })?;
+            if policy == TransactionalMamba::Snapshots {
+                return Ok(Self::Snapshots);
+            }
+        }
+        let rows = counts.iter().zip(baselines);
+        let row = |(&tokens, &baseline)| Mamba2Row {
+            tokens,
+            mode: match mamba_step(tokens, baseline) {
+                MambaStep::Recurrent => NemotronMamba2Mode::Recurrent,
+                MambaStep::Chunked => NemotronMamba2Mode::ChunkedPrefill,
+            },
+        };
+        Ok(Self::Terminal(rows.map(row).collect()))
     }
-    let counts = context.batch.counts();
-    let (mixed, snapshots) = mixer.forward_rows_with_snapshots(normalized, counts, &current)?;
-    for (row, &count) in counts.iter().enumerate() {
-        if count > 0 {
-            step.push_recurrent_row_snapshots(
+}
+
+/// What the attention blocks of one pass share.
+struct AttentionPass<B: Backend> {
+    /// Batched read of every key through this pass.
+    keys: KvBatchReadPlan<B>,
+    /// Absolute query positions `[B, N]`, with a row's last repeated at its padding.
+    ///
+    /// `None` if the rows have equal histories and no padding, and no window applies. Their
+    /// keys are then `[0, W + N)`, and causality is the bottom-right rule.
+    queries: Option<Tensor<B, 2, Int>>,
+    /// Sliding window that can exclude a key in this pass, if any.
+    window: Option<NonZeroUsize>,
+}
+
+/// The mixers of a cached pass, whose rows continue from their history in a decode state.
+///
+/// Blocks run over the compact batch and record what they add to the caches. Nothing is
+/// published here: [`Self::finish`] hands the records to the caller.
+struct CachedMixers<'a, B: Backend> {
+    /// Compact layout of the pass.
+    batch: &'a CompactBatch<B>,
+    /// Tensors of the decode state; only this pass writes them.
+    tensors: &'a mut TensorDecodeState<B>,
+    /// Records of the pass.
+    writes: TensorStepWrites<B>,
+    /// Which cache every block keeps its history in.
+    kinds: Vec<CacheKind>,
+    /// The layer of every block in its cache.
+    slots: Vec<usize>,
+    /// Working length `W_b` of every row before the pass.
+    baselines: Vec<usize>,
+    /// How Mamba-2 blocks evolve and record their state.
+    mamba: MambaPass,
+    /// What attention blocks share; `None` in a model without one.
+    attention: Option<AttentionPass<B>>,
+    /// Whether each block has run its mixer, and so has recorded what it adds.
+    recorded: Vec<bool>,
+    /// What the caller wants to know about the routers.
+    routers: RouterLog<B>,
+}
+
+impl<'a, B: Backend> CachedMixers<'a, B> {
+    /// Starts a pass of `model` that appends `batch` to `tensors`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a cache error for another number of rows than `tensors` has, and the errors
+    /// of [`MambaPass::new`].
+    fn new(
+        model: &NemotronHModel<B>,
+        tensors: &'a mut TensorDecodeState<B>,
+        batch: &'a CompactBatch<B>,
+        options: &ForwardOptions,
+    ) -> Result<Self> {
+        let counts = batch.counts();
+        let baselines = tensors.working_lengths().to_vec();
+        let mamba = MambaPass::new(counts, &baselines, tensors.has_active_transaction())?;
+        let writes = tensors.step(counts)?;
+        // Attention and Mamba-2 blocks address separate compact caches.
+        let kinds = model.cache_kinds();
+        let caches = plan_cache_slots(&kinds);
+        let attention = if caches.attention > 0 {
+            // A window wider than every row's history can exclude nothing. Only
+            // the experiment's explicit window applies; the reference ignores the
+            // serialized `sliding_window`.
+            let longest = longest_end(&baselines, counts);
+            let window = active_window(model.config.attention_window, longest);
+            let window = window.and_then(NonZeroUsize::new);
+            let uniform = batch.plan().is_dense() && all_equal(&baselines) && window.is_none();
+            let queries = (!uniform).then(|| batch.query_positions(&baselines));
+            Some(AttentionPass {
+                keys: tensors.kv_read_plan_through(&writes, KV_GROUP)?,
+                queries: queries.transpose()?,
+                window,
+            })
+        } else {
+            None
+        };
+        Ok(Self {
+            batch,
+            tensors,
+            writes,
+            recorded: vec![false; kinds.len()],
+            kinds,
+            slots: caches.slots,
+            baselines,
+            mamba,
+            attention,
+            routers: RouterLog::new(options, &model.layers),
+        })
+    }
+
+    /// Reads the state that every row's recurrence continues from.
+    fn recurrent_state(&self, layer: usize) -> Result<NemotronMamba2State<B>> {
+        let bank = self.tensors.main().recurrent(RECURRENT_GROUP)?;
+        let read = bank.read_working_batch(layer)?;
+        Ok(NemotronMamba2State {
+            recurrent: read.matrix().clone(),
+            convolution: read.convolution().clone(),
+        })
+    }
+
+    /// Records the state after the last token of every row.
+    fn record_state(&mut self, layer: usize, state: NemotronMamba2State<B>) {
+        self.writes.push_recurrent_batch(
+            RECURRENT_GROUP,
+            layer,
+            state.recurrent,
+            state.convolution,
+        );
+    }
+
+    /// Records the state after each token of every row.
+    ///
+    /// Row `b`'s tokens are slots `0..n_b`, so its snapshots are too.
+    fn record_snapshots(&mut self, layer: usize, snapshots: &Mamba2Snapshots<B>) {
+        for (row, &count) in self.batch.counts().iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let (matrices, convolutions) = (&snapshots.recurrent, &snapshots.convolution);
+            self.writes.push_recurrent_row_snapshots(
                 RECURRENT_GROUP,
                 layer,
                 row,
-                snapshots
-                    .recurrent
-                    .clone()
-                    .narrow(0, row, 1)
-                    .narrow(1, 0, count),
-                snapshots
-                    .convolution
-                    .clone()
-                    .narrow(0, row, 1)
-                    .narrow(1, 0, count),
+                matrices.clone().narrow(0, row, 1).narrow(1, 0, count),
+                convolutions.clone().narrow(0, row, 1).narrow(1, 0, count),
             );
         }
     }
-    Ok(mixed)
+
+    /// Returns the records of all blocks, publishable as one step, and the routers' answers.
+    ///
+    /// Every layer of a decode state holds the same tokens. A block whose mixer an added
+    /// layer replaced has recorded none, so this records zero keys and values for it, which
+    /// nothing reads, or a recurrent state that its tokens left as it was. A decode state of
+    /// an extended model works only with the same replacements.
+    ///
+    /// # Errors
+    ///
+    /// Returns cache errors for a state without the group of such a block.
+    fn finish(mut self) -> Result<(TensorStepWrites<B>, Vec<RouterDiagnostics<B>>)> {
+        let (rows, slots) = (self.baselines.len(), self.batch.width());
+        for index in 0..self.kinds.len() {
+            if self.recorded[index] {
+                continue;
+            }
+            let layer = self.slots[index];
+            match (self.kinds[index], &self.mamba) {
+                (CacheKind::Attention, _) => {
+                    let spec = self.tensors.main().native_kv(KV_GROUP)?.spec();
+                    let shape = [rows, spec.key_value_heads(), slots, spec.head_dimension()];
+                    let zeros = Tensor::zeros(shape, (self.tensors.device(), spec.dtype()));
+                    self.writes
+                        .push_kv_batch(KV_GROUP, layer, zeros.clone(), zeros);
+                }
+                (CacheKind::Recurrent, MambaPass::Terminal(_)) => {
+                    let state = self.recurrent_state(layer)?;
+                    self.record_state(layer, state);
+                }
+                (CacheKind::Recurrent, MambaPass::Snapshots) => {
+                    let repeated = unchanged_snapshots(self.recurrent_state(layer)?, slots);
+                    self.record_snapshots(layer, &repeated);
+                }
+                (CacheKind::Stateless, _) => {}
+            }
+        }
+        Ok((self.writes, self.routers.into_diagnostics()))
+    }
 }
 
-/// Writes one attention block's keys ahead and attends over every row's history.
-///
-/// Keys and values `[B, kv_heads, N, head_dim]` land in slots
-/// `[W_b, W_b + n_b)` of the full cache; attention then reads the zero-copy
-/// view `[0, max_b(W_b + n_b))`. Invalid slots (beyond a row's end) are
-/// excluded and their values zeroed, so stale bytes can never reach a row.
-fn cached_attention<B: Backend>(
-    attention: &GroupedQueryAttention<B>,
-    normalized: Tensor<B, 3>,
-    layer: usize,
-    state: &mut NemotronHDecodeState<B>,
-    step: &mut TensorStepWrites<B>,
-    context: &PassContext<'_, B>,
-) -> Result<Tensor<B, 3>> {
-    let mut projection = attention.project_self(normalized)?;
-    let plan = context
-        .kv_plan
-        .as_ref()
-        .ok_or_else(|| Error::Cache("Nemotron-H attention block has no KV read plan".into()))?;
-    state.tensors.write_kv_ahead(
-        step,
-        KV_GROUP,
-        layer,
-        projection.key.clone(),
-        projection.value.clone(),
-    )?;
-    let read = state.tensors.read_kv_through(step, KV_GROUP, layer, plan)?;
-    let complete = read
-        .retained_positions()
-        .iter()
-        .zip(context.baselines.iter().zip(context.batch.counts()))
-        .all(|(retained, (&baseline, &count))| *retained == (0..baseline + count));
-    if !complete {
-        return Err(Error::Cache(
-            "Nemotron-H full attention cache unexpectedly evicted history".into(),
-        ));
+impl<B: Backend> Mixers<B> for CachedMixers<'_, B> {
+    /// Continues every row's recurrence and records its new state.
+    fn recur(
+        &mut self,
+        index: usize,
+        mamba: &NemotronMamba2<B>,
+        input: Tensor<B, 3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let (layer, points) = (self.slots[index], Layer::decoder(index).recurrence());
+        let state = self.recurrent_state(layer)?;
+        let mixed = match &self.mamba {
+            MambaPass::Terminal(rows) => {
+                let (mixed, next) =
+                    mamba.forward_rows_with_hooks(input, rows, &state, points, hooks)?;
+                self.record_state(layer, next);
+                mixed
+            }
+            MambaPass::Snapshots => {
+                let counts = self.batch.counts();
+                let (mixed, snapshots) = mamba
+                    .forward_rows_with_snapshots_and_hooks(input, counts, &state, points, hooks)?;
+                self.record_snapshots(layer, &snapshots);
+                mixed
+            }
+        };
+        self.recorded[index] = true;
+        Ok(mixed)
     }
-    let segment = read
-        .materialize()
-        .ok_or_else(|| Error::Cache("Nemotron-H attention read returned no keys".into()))?;
-    projection.key = segment.keys().clone();
-    projection.value = segment.masked_values();
-    match &context.query_positions {
-        // Dense rows of equal length without an active window: the keys are
-        // `[0, W + N)` for every row, which is exactly bottom-right causality.
-        None => attention.attend(projection, None, None, true),
-        Some(positions) => {
-            let mask = segment.exclusion_mask(positions, attention.query_heads, context.window)?;
-            attention.attend(projection, Some(mask), None, false)
+
+    /// Writes the pass's keys and values ahead and attends over every row's history.
+    ///
+    /// Keys and values `[B, kv_heads, N, head_dim]` land in slots `[W_b, W_b + n_b)` of the
+    /// full cache; attention then reads the zero-copy view `[0, max_b(W_b + n_b))`. Invalid
+    /// slots (beyond a row's end) are excluded and their values zeroed, so stale bytes can
+    /// never reach a row.
+    ///
+    /// Hooks see queries, keys, and values of the pass's own tokens before the cache is
+    /// written, so later passes read an edited key or value.
+    fn attend(
+        &mut self,
+        index: usize,
+        attention: &GroupedQueryAttention<B>,
+        input: Tensor<B, 3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let (layer, points) = (self.slots[index], Layer::decoder(index).self_attention());
+        let shared = self
+            .attention
+            .as_ref()
+            .ok_or_else(|| Error::Cache("Nemotron-H attention block has no KV read plan".into()))?;
+        let mut projection = attention
+            .project_self_with_hooks(input, points, hooks)?
+            .with_hooks(points, hooks)?;
+        self.tensors.write_kv_ahead(
+            &mut self.writes,
+            KV_GROUP,
+            layer,
+            projection.key.clone(),
+            projection.value.clone(),
+        )?;
+        let tensors = &*self.tensors;
+        let read = tensors.read_kv_through(&self.writes, KV_GROUP, layer, &shared.keys)?;
+        let complete = read
+            .retained_positions()
+            .iter()
+            .zip(self.baselines.iter().zip(self.batch.counts()))
+            .all(|(retained, (&baseline, &count))| *retained == (0..baseline + count));
+        if !complete {
+            return Err(Error::Cache(
+                "Nemotron-H full attention cache unexpectedly evicted history".into(),
+            ));
         }
+        let segment = read
+            .materialize()
+            .ok_or_else(|| Error::Cache("Nemotron-H attention read returned no keys".into()))?;
+        projection.key = segment.keys().clone();
+        projection.value = segment.masked_values();
+        let heads = attention.query_heads;
+        let mask = match &shared.queries {
+            Some(queries) => Some(segment.exclusion_mask(queries, heads, shared.window)?),
+            None => None,
+        };
+        let causal = mask.is_none();
+        // Full storage is chronological: slot `k` holds position `k` where it holds a key.
+        let keys = || {
+            let positions = segment.key_positions().clone();
+            Ok(KeyAxis::chronological(
+                positions,
+                segment.key_valid().cloned(),
+            ))
+        };
+        let mixed = hooks.with_keys(keys, |hooks| {
+            attention.attend_cached_with_hooks(projection, mask, None, causal, points, hooks)
+        })?;
+        self.recorded[index] = true;
+        Ok(mixed)
+    }
+
+    /// Routes the packed tokens, so that padding never reaches a router or an expert.
+    fn route(
+        &mut self,
+        index: usize,
+        moe: &NemotronHMoe<B>,
+        input: Tensor<B, 3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let (batch, layer) = (self.batch, Layer::decoder(index));
+        let (mixed, routed) = moe.forward_packed(input, batch, layer, hooks)?;
+        let logits = &routed.router_logits;
+        let kept = moe.experts_per_token;
+        self.routers.record(
+            index,
+            || batch.to_rectangular(batch.unpack(logits.clone())?),
+            || nemotron_load_balancing_loss(logits.clone().unsqueeze(), kept, None),
+        )?;
+        Ok(mixed)
+    }
+}
+
+/// Repeats a state for each of `tokens` tokens, none of which changed it.
+fn unchanged_snapshots<B: Backend>(
+    state: NemotronMamba2State<B>,
+    tokens: usize,
+) -> Mamba2Snapshots<B> {
+    let [batch, heads, rows, columns] = state.recurrent.dims();
+    let [_, channels, width] = state.convolution.dims();
+    Mamba2Snapshots {
+        recurrent: insert_axis::<B, 4, 5, _>(state.recurrent, 1)
+            .expand([batch, tokens, heads, rows, columns]),
+        convolution: insert_axis::<B, 3, 4, _>(state.convolution, 1)
+            .expand([batch, tokens, channels, width]),
     }
 }
 
@@ -1059,3 +1317,7 @@ fn mamba_state_dtype(name: &str) -> Result<DType> {
 #[cfg(test)]
 #[path = "decode_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hooked_decode_tests.rs"]
+mod hooked_decode_tests;

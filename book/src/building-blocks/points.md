@@ -48,9 +48,9 @@ shows those of the parts it has:
 | `mlp_input()`, `mlp_output()` | What the feed-forward layer receives, and what it returns |
 | `mlp_pre_activation()`, `mlp_activation()` | Neurons before and after the nonlinearity. In a gated feed-forward layer, such as SwiGLU, only the gate |
 
-Muse Glimmer has no `.scores()` or `.pattern()`, and some checkpoints list these two only
-after [a setting](./attention.md#reading-scores-and-patterns). Differential attention has none
-of the points per head. [Recurrent layers](#inside-recurrent-layers) have others instead, and
+Muse Glimmer has no `.scores()` or `.pattern()`, and T5 lists these two only after
+[a setting](./attention.md#reading-scores-and-patterns).
+[Recurrent layers](#inside-recurrent-layers) have other points per head, and
 [expert layers](#inside-expert-layers) have others than the two for neurons.
 
 With grouped-query attention, `.key()` and `.value()` have fewer heads than `.query()`,
@@ -66,12 +66,14 @@ What that model adds is in two points of its own, which its catalog lists as
 normalizes the whole sum instead.
 
 Latent attention adds `kv_latent()`, and also `query_latent()` if it compresses the
-queries.
+queries. In differential attention, two heads form a pair and subtract their patterns.
+`.pattern()` holds the pattern of each head before that, and `.head_context()` its half of the
+pair's result.
 
 ## Finer points
 
-**Checkpoints of the Llama family and Gemma, and models built from a spec,** show more of a
-block. No other family has these points so far:
+Most models show more of a block. **Only Muse Glimmer, T5, GPT-2, and GPT-NeoX do not have
+these points yet:**
 
 | Point | What it holds |
 | --- | --- |
@@ -83,9 +85,10 @@ block. No other family has these points so far:
 | `attention_norm_scale()`, `mlp_norm_scale()` | The number by which the normalization before attention, or before the feed-forward layer, divides each token, `[batch, token, 1]` |
 | `Stack::Decoder.final_norm_scale()` | The same number for the last normalization |
 
-A block has only those that fit its parts. Latent attention, differential attention, and
-recurrent layers have none of the four points per head. A block with nothing after its
-attention has no `residual_mid()`. Attention with a gate on its output adds `.output_gate()`.
+A block has only those that fit its parts. Recurrent layers have none of the four points per
+head, and expert layers neither `mlp_neurons()` nor `mlp_content()`. A block with nothing after
+its attention, like every block of Nemotron-H, has no `residual_mid()`. Attention with a gate on
+its output adds `.output_gate()`.
 A decoder block with cross-attention adds `residual_mid_cross()`, the residual stream after
 the cross-attention, and `cross_attention_norm_scale()`, the divisor of the normalization
 before it.
@@ -159,8 +162,6 @@ has the code.
 
 Know these limits:
 
-- **Complete passes only.** Hooks see the experts of a checkpoint when the model reads a whole
-  text, not while it [generates with a cache](./generation.md#generate-with-hooks).
 - **`expert_ids()` takes no edit**, because the scores decide. Edit `router_logits()` instead.
 - **A very low score does not always keep an expert out.** With the fixed bias of DeepSeek-V3
   and Nemotron-H, such an expert may still fill a slot, but then with a weight of practically
@@ -212,7 +213,6 @@ hooks.edit(mamba.time_step().token(3), |x| x.zeros_like());
 
 Know these limits:
 
-- **Complete passes only**, as for experts.
 - **The state is not the only way from token to token.** A short convolution in front of it
   mixes each token with the last few. A token that you keep out of the state still reaches the
   next few tokens that way.
@@ -288,17 +288,17 @@ never get an empty result by mistake.
 Two methods tell more about an entry:
 
 - **`point.size(Axis::Head)`** is the number of heads, before any run. `Axis::Channel` gives the
-  number of neurons or channels in the same way. The Llama family, Gemma, and models built from a
-  spec state these sizes for the residual stream, for attention other than latent attention, and
-  for feed-forward layers without experts. Otherwise the result is `None`.
+  number of neurons or channels in the same way, and `Axis::EXPERT` the number of experts. Muse
+  Glimmer, T5, GPT-2, and GPT-NeoX do not state these sizes yet; there, the result is `None`. So
+  it is in every model for rows and tokens, which depend on the input.
 - **`point.is_read_only()`** is true for `expert_ids()` and for the
   [sink probability](./attention.md#patterns-of-a-loaded-checkpoint), which you can capture but
   not edit. Leave such points out when you edit every point of a catalog.
 
-> **`.pattern()` missing?** gpt-oss, Qwen3.5, Qwen3-MoE, Nemotron-H, and T5 need the setting
-> described under [Attention](./attention.md#patterns-of-a-loaded-checkpoint). GPT-2 and
-> GPT-NeoX start with it and lose the pattern if you switch them to `BackendDefault`. Muse
-> Glimmer, differential attention, DeltaNet, and Mamba-2 never offer a pattern.
+> **`.pattern()` missing?** T5 needs the setting described under
+> [Attention](./attention.md#patterns-of-a-loaded-checkpoint). GPT-2 and GPT-NeoX start with it
+> and lose the pattern if you switch them to `BackendDefault`. Muse Glimmer, DeltaNet, and
+> Mamba-2 never offer a pattern.
 
 The [activation guide](https://github.com/NoahIsCool/burn-transformers/blob/main/EXPERIMENTS.md#find-the-right-point)
 lists the differences between model families.

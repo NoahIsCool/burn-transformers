@@ -27,10 +27,12 @@
 //! their slots ahead of attention and attends over one zero-copy view of each
 //! row's `[0, W_b + n_b)` keys.
 //!
-//! Both pieces are family-independent; the Qwen3.5 and Qwen3-MoE decoders
-//! share them.
-
-use core::num::NonZeroUsize;
+//! Hooks address tokens by the caller's columns and keys by cache position.
+//! [`CompactBatch::pass_layout`] names the column of every slot, and every
+//! attention call names the position of every key.
+//!
+//! Neither piece depends on the family. Qwen3-MoE and gpt-oss use [`CompactBatch`] as well,
+//! through `models::shared::cached_keys`, which also knows sliding windows and rings.
 
 use burn::tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend};
 
@@ -39,6 +41,8 @@ use crate::{
     architecture::TokenMask,
     attention::GroupedQueryAttention,
     cache::{KvBatchReadPlan, TensorDecodeState, TensorStepWrites},
+    intervention::{AttentionPoints, Hooks, KeyAxis, PassLayout},
+    layout, operations,
     position::{
         RopeConfig, RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies,
     },
@@ -47,7 +51,7 @@ use crate::{
 use crate::models::{
     qwen3_5::plan::{
         all_equal, columns_below, compact_row_plan, prefix_rows, row_counts, signed_index,
-        slot_positions, slot_validity, strictly_increasing, widest,
+        slot_columns, slot_positions, slot_validity, strictly_increasing, widest,
     },
     shared::select_hidden_with_last_columns,
 };
@@ -190,6 +194,23 @@ impl<B: Backend> CompactBatch<B> {
         &self.cache_positions
     }
 
+    /// Describes the block to the hook engine, which addresses the caller's columns.
+    ///
+    /// `valid_columns` are the columns that [`Self::new`] received.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`PassLayout::compacted`], which a planned batch never
+    /// causes: its columns increase within every row.
+    pub(crate) fn pass_layout(
+        &self,
+        valid_columns: &[Vec<usize>],
+        device: &B::Device,
+    ) -> Result<PassLayout<B>> {
+        let slots = slot_columns(valid_columns, self.width).concat();
+        PassLayout::compacted(self.sequence, slots, &self.starts, device)
+    }
+
     /// Returns the `[B, N]` slot validity as a token mask, or `None` without padding.
     pub(crate) fn token_mask(&self) -> Option<TokenMask<B>> {
         self.valid.clone().map(TokenMask::new)
@@ -226,12 +247,8 @@ impl<B: Backend> CompactBatch<B> {
         match &self.valid {
             None => compact,
             Some(valid) => {
-                let [batch, width, depth] = compact.dims();
-                let padding = valid
-                    .clone()
-                    .bool_not()
-                    .reshape([batch, width, 1])
-                    .expand([batch, width, depth]);
+                let padding = layout::insert_axis::<B, 2, 3, _>(valid.clone().bool_not(), 2);
+                let padding = padding.expand(compact.dims());
                 compact.mask_fill(padding, 0.0)
             }
         }
@@ -244,7 +261,7 @@ impl<B: Backend> CompactBatch<B> {
         let compact = self.zero_padding(compact);
         let [batch, width, depth] = compact.dims();
         let zeros = |columns: usize| {
-            Tensor::<B, 3>::zeros(
+            operations::zeros(
                 [batch, columns, depth],
                 (&compact.device(), compact.dtype()),
             )
@@ -253,14 +270,8 @@ impl<B: Backend> CompactBatch<B> {
             Some(slots) => {
                 // Slot `N` of `[compact | 0]` is the zero row addressed by padding.
                 let padded = Tensor::cat(vec![compact.clone(), zeros(1)], 1);
-                padded.gather(
-                    1,
-                    slots.clone().reshape([batch, self.sequence, 1]).expand([
-                        batch,
-                        self.sequence,
-                        depth,
-                    ]),
-                )
+                let slots = layout::insert_axis::<B, 2, 3, _>(slots.clone(), 2);
+                padded.gather(1, slots.expand([batch, self.sequence, depth]))
             }
             None if width == self.sequence => compact,
             // A prefix layout has `N <= S` (`plan::lemma_prefix_rows_fit`).
@@ -281,10 +292,9 @@ impl<B: Backend> CompactBatch<B> {
             .iter()
             .map(|&count| signed_index(count.saturating_sub(1)))
             .collect::<Vec<_>>();
-        let slots = Tensor::<B, 2, Int>::from_data(TensorData::new(slots, [batch, 1]), &device)
-            .reshape([batch, 1, 1])
-            .expand([batch, 1, depth]);
-        self.zero_padding(compact).gather(1, slots)
+        let slots = Tensor::<B, 3, Int>::from_data(TensorData::new(slots, [batch, 1, 1]), &device);
+        self.zero_padding(compact)
+            .gather(1, slots.expand([batch, 1, depth]))
     }
 
     /// Selects the hidden states whose logits a call requested.
@@ -312,10 +322,9 @@ impl<B: Backend> CompactBatch<B> {
 /// Per-step state shared by every full-attention layer of one native-KV group.
 ///
 /// Rotary tables, the read plan through the step's own tokens, and the
-/// exclusion masks depend only on the step's positions and lengths, not on
+/// exclusion mask depend only on the step's positions and lengths, not on
 /// the layer, so they are built once and reused: the tables when the step
-/// starts, each mask (one per distinct sliding window) by the first layer
-/// that needs it.
+/// starts, the mask by the first layer that needs it.
 pub(crate) struct CachedAttention<B: Backend> {
     /// Cosine/sine tables `[B, 1, N, rotary]` in the activation dtype.
     rotary: RotaryAngles<B>,
@@ -323,9 +332,8 @@ pub(crate) struct CachedAttention<B: Backend> {
     plan: KvBatchReadPlan<B>,
     /// Native-KV group the layers read and write.
     group: usize,
-    /// Exclusion planes `[B, 1, N, K]` (`true` = excluded, broadcast over heads
-    /// by attention) per sliding window (`None` = global).
-    masks: Vec<(Option<NonZeroUsize>, Tensor<B, 4, Bool>)>,
+    /// Excluded links `[B, heads, N, K]`, once a layer needed them.
+    mask: Option<Tensor<B, 4, Bool>>,
 }
 
 impl<B: Backend> CachedAttention<B> {
@@ -352,7 +360,7 @@ impl<B: Backend> CachedAttention<B> {
             rotary: rotary_angles_from_frequencies(&frequencies, positions)?.to_dtype(dtype),
             plan: tensors.kv_read_plan_through(writes, group)?,
             group,
-            masks: Vec::new(),
+            mask: None,
         })
     }
 
@@ -360,30 +368,36 @@ impl<B: Backend> CachedAttention<B> {
     ///
     /// The new keys and values land in their cache slots before attention,
     /// which then reads keys and values `[B, kv_heads, K, d]` through one view.
-    /// A query at cache position `q` sees keys `k <= q` and, with a sliding
-    /// `window`, only `k > q - window`. A uniform batch without a window uses
+    /// A query at cache position `q` sees keys `k <= q`. A uniform batch uses
     /// the backend's bottom-right causal path and no mask. Invalid slots
     /// (beyond a row's `W_b + n_b`) have their values zeroed so stale
     /// non-finite bytes cannot poison a row; padding outputs are zeroed for
     /// the same reason.
     ///
+    /// `hooks` see the points of [`GroupedQueryAttention::activation_points`] at
+    /// `points`. Queries, keys, and values are the step's own tokens and are shown
+    /// before the cache is written, so later steps read an edited key or value.
+    ///
     /// # Errors
     ///
-    /// Returns projection, rotary, cache, or attention errors.
+    /// Returns projection, rotary, cache, or attention errors, and those of the
+    /// registered actions.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn attend(
+    pub(crate) fn attend_with_hooks(
         &mut self,
         module: &GroupedQueryAttention<B>,
         normalized: Tensor<B, 3>,
         cache_layer: usize,
-        window: Option<NonZeroUsize>,
         layout: &CompactBatch<B>,
         tensors: &mut TensorDecodeState<B>,
         writes: &mut TensorStepWrites<B>,
+        points: AttentionPoints,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let mut projection = module.project_self(normalized)?;
+        let mut projection = module.project_self_with_hooks(normalized, points, hooks)?;
         (projection.query, projection.key) =
             apply_rotary(projection.query, projection.key, &self.rotary)?;
+        let mut projection = projection.with_hooks(points, hooks)?;
         tensors.write_kv_ahead(
             writes,
             self.group,
@@ -395,22 +409,27 @@ impl<B: Backend> CachedAttention<B> {
             .read_kv_through(writes, self.group, cache_layer, &self.plan)?
             .materialize()
             .ok_or_else(|| Error::Cache("cached attention step read no key".into()))?;
-        // With every row sharing one cursor and width and no window,
-        // causality is the bottom-right rule over `[0, W + N)`.
-        let causal = window.is_none() && layout.is_uniform();
-        let mask = if causal {
-            None
-        } else if let Some((_, mask)) = self.masks.iter().find(|(known, _)| *known == window) {
-            Some(mask.clone())
-        } else {
-            let mask =
-                segment.exclusion_mask(layout.cache_positions(), module.query_heads, window)?;
-            self.masks.push((window, mask.clone()));
-            Some(mask)
-        };
+        // With every row sharing one cursor and width, causality is the
+        // bottom-right rule over `[0, W + N)`.
+        let causal = layout.is_uniform();
+        if !causal && self.mask.is_none() {
+            let positions = layout.cache_positions();
+            self.mask = Some(segment.exclusion_mask(positions, module.query_heads, None)?);
+        }
+        let mask = self.mask.clone();
         projection.key = segment.keys().clone();
         projection.value = segment.masked_values();
-        let mixed = module.attend(projection, mask, None, causal)?;
+        // Full storage is chronological: slot `k` holds position `k` where it holds a key.
+        let keys = || {
+            let positions = segment.key_positions().clone();
+            Ok(KeyAxis::chronological(
+                positions,
+                segment.key_valid().cloned(),
+            ))
+        };
+        let mixed = hooks.with_keys(keys, |hooks| {
+            module.attend_cached_with_hooks(projection, mask, None, causal, points, hooks)
+        })?;
         Ok(layout.zero_padding(mixed))
     }
 }

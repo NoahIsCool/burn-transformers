@@ -101,6 +101,16 @@ fn parameters_explain_every_activation() {
         norm_placement,
         ..layer(mixer)
     };
+    // Each head has the matrix that reads its half of the pair.
+    let pairs = MixerSpec::DifferentialAttention(DifferentialAttentionSpec {
+        query_heads: 4,
+        key_value_heads: 2,
+        head_dim: 4,
+        lambda_init: 0.3,
+        position: rope(),
+        connectivity: AttentionConnectivity::default(),
+        bias: true,
+    });
     for tied in [false, true] {
         let model = causal(
             vec![
@@ -122,11 +132,17 @@ fn parameters_explain_every_activation() {
                     zero_centered,
                     NormPlacement::Sandwich,
                 ),
+                block(
+                    pairs.clone(),
+                    FeedForwardSpec::Dense(biased(Activation::Silu)),
+                    layer_norm,
+                    NormPlacement::Pre,
+                ),
             ],
             tied,
         );
-        let mut anatomy = Anatomy::dense(3);
-        (anatomy.mlps, anatomy.experts) = (vec![0, 1], vec![2]);
+        let mut anatomy = Anatomy::dense(4);
+        (anatomy.mlps, anatomy.experts) = (vec![0, 1, 3], vec![2]);
         anatomy.route = Box::new(|layer, input| {
             let feed_forward = &model.layers()[layer.index()].feed_forward;
             let ModularFeedForward::MixtureOfExperts(experts) = feed_forward else {

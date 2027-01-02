@@ -90,6 +90,78 @@ fn clamped_swiglu_matches_the_shared_unit_and_emits_gate_points() {
     );
 }
 
+/// The four points of the clamped branch hold the steps of its equations, and the later steps
+/// use what an edit makes of one.
+#[test]
+fn clamped_swiglu_goes_on_from_its_edited_steps() {
+    /// Largest accepted difference.
+    const TOLERANCE: f32 = 1e-6;
+
+    /// The edit.
+    fn bend(x: Tensor<TestBackend, 3>) -> Tensor<TestBackend, 3> {
+        x * -0.75 + 0.375
+    }
+
+    let device = Default::default();
+    let spec = FeedForwardSpec::ClampedSwiGlu(ClampedSwiGluSpec {
+        intermediate_size: 6,
+        bias: true,
+        limit: 0.5,
+        alpha: 1.702,
+        up_offset: 1.0,
+    });
+    let branch = branch(&spec, &device);
+    let ModularFeedForward::ClampedSwiGlu(clamped) = &branch else {
+        panic!("expected a clamped branch");
+    };
+    let projections = &clamped.projections;
+    let linear = |input, projection| operations::linear(input, projection).unwrap();
+    // Every step and the output, computed from the equations.
+    let steps = |edited: Option<usize>| {
+        let edit = |step, value| match edited == Some(step) {
+            true => bend(value),
+            false => value,
+        };
+        let pre = edit(0, linear(input(&device), &projections.gate_proj));
+        let gate = pre.clone().clamp_max(0.5);
+        let gate = edit(1, gate.clone() * sigmoid(gate * 1.702));
+        let content = linear(input(&device), &projections.up_proj);
+        let content = edit(2, content.clamp(-0.5, 0.5) + 1.0);
+        let neurons = edit(3, gate.clone() * content.clone());
+        let output = linear(neurons.clone(), &projections.down_proj);
+        [pre, gate, content, neurons, output]
+    };
+    let layer = Layer::decoder(0);
+    let points = [
+        layer.mlp_pre_activation(),
+        layer.mlp_activation(),
+        layer.mlp_content(),
+        layer.mlp_neurons(),
+    ];
+    let [.., untouched] = steps(None);
+    for edited in [None, Some(0), Some(1), Some(2), Some(3)] {
+        let mut hooks = Hooks::new();
+        if let Some(step) = edited {
+            hooks.edit(points[step].clone(), bend);
+        }
+        let shown = points.clone().map(|point| hooks.capture(point));
+        let (output, _) = hooks
+            .run(branch.activation_points(layer), |hooks| {
+                branch.forward(input(&device), None, layer, hooks)
+            })
+            .unwrap();
+        let moved = (output.clone() - untouched.clone()).abs().max();
+        let moved = moved.into_scalar();
+        assert_eq!(moved > 100.0 * TOLERANCE, edited.is_some(), "{edited:?}");
+        let shown = shown.iter().map(|capture| hooks.get(capture).unwrap());
+        for (actual, expected) in shown.chain([output]).zip(steps(edited)) {
+            let tolerance = Tolerance::absolute(TOLERANCE);
+            let (actual, expected) = (actual.into_data(), expected.into_data());
+            actual.assert_approx_eq::<f32>(&expected, tolerance);
+        }
+    }
+}
+
 /// The ungated branch equals the shared dense MLP and exposes `up x` and its activation.
 #[test]
 fn ungated_mlp_matches_the_shared_dense_block() {

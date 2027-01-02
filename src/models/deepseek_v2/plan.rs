@@ -25,6 +25,15 @@
 //! [`latent_cache_bytes`] checks both and returns the total and per-token
 //! bytes the decode state reports ([`LatentBytes`]).
 //!
+//! # Edited keys
+//!
+//! No latent describes a key or a value that an action edited, so a layer with
+//! such a token holds the keys and values of all its tokens. For every row of
+//! `L` tokens the decode state remembers a slot `f < L` with `f <= s` for every
+//! edited slot `s`, or none if no slot is edited. [`first_edited_after`] moves
+//! this bound past an appended pass and [`first_edited_within`] past the removal
+//! of the last tokens. A layer without a bound in any row holds no edit.
+//!
 //! Every function is checked through `verus/deepseek_muse.rs`.
 
 #[cfg(verus_keep_ghost)]
@@ -47,6 +56,20 @@ pub open spec fn sparse_count(layers: int, first_dense: int, frequency: int) -> 
     } else {
         sparse_count(layers - 1, first_dense, frequency)
             + if sparse_spec(layers - 1, first_dense, frequency) { 1int } else { 0int }
+    }
+}
+
+/// `first` bounds the `edited` slots of a row with `length` tokens.
+///
+/// All of them hold a token and none lies before `first`, which is a token's slot too.
+/// Without a bound there is no edited slot.
+pub open spec fn bounds_edits(first: Option<usize>, edited: Set<int>, length: int) -> bool {
+    match first {
+        Some(first) => {
+            &&& first < length
+            &&& forall|slot: int| #[trigger] edited.contains(slot) ==> first <= slot < length
+        },
+        None => forall|slot: int| !#[trigger] edited.contains(slot),
     }
 }
 
@@ -257,7 +280,50 @@ pub(crate) fn latent_cache_bytes(
     Ok(LatentBytes { total, per_token })
 }
 
+/// Bounds the edited slots of a row after a pass that may have edited its own tokens.
+///
+/// `first` is the bound before the pass, which appended `count` tokens from slot `start`
+/// on, the number of tokens that the row had. Proved: the result bounds the slots that
+/// were edited before together with any of the new ones ([module documentation](self)).
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(after =>
+    ensures
+        forall|edited: Set<int>, new: Set<int>|
+            bounds_edits(first, edited, start as int)
+                && (forall|slot: int| #[trigger] new.contains(slot)
+                    ==> start <= slot < start + count)
+                ==> #[trigger] bounds_edits(after, edited.union(new), start + count),
+))]
+pub(crate) fn first_edited_after(
+    first: Option<usize>,
+    start: usize,
+    count: usize,
+) -> Option<usize> {
+    match first {
+        None if count > 0 => Some(start),
+        bound => bound,
+    }
+}
+
+/// Bounds the edited slots among the `length` tokens that are left in a row.
+///
+/// Proved: if `first` bounds the edited slots of a longer row, the result bounds those
+/// below `length`. So a missing bound says that none of the tokens that are left is edited.
+#[cfg_attr(verus_keep_ghost, verus_verify)]
+#[cfg_attr(verus_keep_ghost, verus_spec(within =>
+    ensures
+        forall|edited: Set<int>, before: int|
+            #[trigger] bounds_edits(first, edited, before) && length <= before
+                ==> bounds_edits(within, edited.filter(|slot: int| slot < length), length as int),
+))]
+pub(crate) fn first_edited_within(first: Option<usize>, length: usize) -> Option<usize> {
+    match first {
+        Some(first) if first < length => Some(first),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 #[path = "plan_tests.rs"]
-/// Schedule, routing, and latent-geometry arithmetic against reference definitions.
+/// Schedule, routing, and latent-cache arithmetic against reference definitions.
 mod tests;

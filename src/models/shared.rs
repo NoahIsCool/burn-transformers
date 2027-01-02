@@ -13,7 +13,13 @@
 //!   vocabulary projection;
 //! * [`rows`] validates stateful calls and plans per-row compaction and
 //!   scatter with a constant number of kernels per tensor;
-//! * [`patterns`] returns the attention patterns of a pass through hooks;
+//! * [`hooked`] evaluates a residual branch and the final norm of a decoder
+//!   with their hook points;
+//! * [`patterns`] returns the attention patterns of a pass through hooks, and
+//!   [`padding`] tells hooks which tokens of a complete pass are padding;
+//! * [`routed_decoder`] runs the blocks of Qwen3-MoE and gpt-oss, whose
+//!   feed-forward networks may route tokens to experts, and [`cached_keys`]
+//!   gives their attention the keys of a batched cached step;
 //! * [`checks`] batches every validation statistic into one device-to-host
 //!   readback;
 //! * [`plan`] holds the dependency-free index planning, verified in place by
@@ -54,23 +60,29 @@
 
 pub(crate) mod block;
 pub(crate) mod block_plan;
+pub(crate) mod cached_keys;
 pub(crate) mod checks;
 pub(crate) mod decoder_plan;
 #[cfg(test)]
 pub(crate) mod expert_conformance;
 #[cfg(test)]
+pub(crate) mod extension_conformance;
+#[cfg(test)]
 pub(crate) mod fp8_conformance;
 #[cfg(test)]
 pub(crate) mod hook_conformance;
+pub(crate) mod hooked;
 pub(crate) mod input;
 pub(crate) mod load_audit;
 pub(crate) mod logits;
 #[cfg(test)]
 pub(crate) mod mixer_host;
+pub(crate) mod padding;
 pub(crate) mod patterns;
 pub(crate) mod plan;
 #[cfg(test)]
 pub(crate) mod recurrence_conformance;
+pub(crate) mod routed_decoder;
 pub(crate) mod rows;
 pub(crate) mod scaling;
 pub(crate) mod speculation;

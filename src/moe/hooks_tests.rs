@@ -3,12 +3,12 @@
 //! Expected values come from the host oracle of [`super::super::host`]. Whole models are
 //! checked by `crate::models::shared::expert_conformance`.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 use burn::{
     backend::Flex,
     module::Param,
-    tensor::{Bool, DType, Int, Tensor, TensorData, backend::Backend},
+    tensor::{Bool, DType, IndexingUpdateOp, Int, Tensor, TensorData, backend::Backend},
 };
 use proptest::prelude::*;
 
@@ -16,8 +16,10 @@ use super::*;
 use crate::{
     architecture::Activation,
     feed_forward::{ClampedSwiGlu, DenseFeedForwardConfig},
-    intervention::Axis,
-    models::shared::test_support::{deterministic_parameters, floats, mask_from_rows},
+    intervention::{Axis, Padding},
+    models::shared::test_support::{
+        deterministic_parameters, floats, halve_token, mask_from_rows, max_gap,
+    },
     moe::{
         RoutedExpertPrecision, RoutedWeightingPrecision, SparseMoe, SparseMoeConfig,
         dispatch_routed_experts_in_blocks,
@@ -203,6 +205,75 @@ fn the_catalog_follows_the_emission_order() {
     }
 }
 
+/// Returns the shape of the activation at `point` in a pass over three tokens.
+fn shape_at(moe: &SparseMoe<TestBackend>, point: &PointInfo) -> Vec<usize> {
+    let seen = RefCell::new(Vec::new());
+    let mut hooks = Hooks::new();
+    match point.rank() {
+        3 => hooks.observe(Point::<3>::try_from(point.clone()).unwrap(), |x| {
+            seen.borrow_mut().extend(x.dims());
+        }),
+        _ => hooks.observe(Point::<4>::try_from(point.clone()).unwrap(), |x| {
+            seen.borrow_mut().extend(x.dims());
+        }),
+    }
+    run(moe, None, &states([1, 3, 6]), None, &mut hooks).unwrap();
+    drop(hooks);
+    seen.into_inner()
+}
+
+/// The catalog states every extent of an activation except its rows and tokens.
+#[test]
+fn the_catalog_states_what_the_layer_fixes() {
+    let mut config = SparseMoeConfig::new(6, 7, 4, 2);
+    config.shared_experts = 1;
+    let mut moe = sparse::<TestBackend>(&config, 4);
+    let stated = |moe: &SparseMoe<TestBackend>, point: Point<4>| {
+        let points = moe.activation_points(LAYER);
+        let point = points.iter().find(|entry| **entry == point.info()).unwrap();
+        [Axis::EXPERT_SLOT, Axis::Channel].map(|axis| point.size(axis))
+    };
+    let points = moe.activation_points(LAYER);
+    assert_eq!(points.len(), 7);
+    for point in &points {
+        let fixed = point.axes.iter().zip(shape_at(&moe, point));
+        for (axis, extent) in fixed {
+            let input = matches!(axis, Axis::Batch | Axis::Token);
+            assert_eq!(
+                point.size(*axis),
+                (!input).then_some(extent),
+                "{}",
+                point.name
+            );
+        }
+    }
+
+    // Unequal experts still write vectors of one width, but their neurons have none in common.
+    moe.routed[1] = sparse(&SparseMoeConfig::new(6, 9, 4, 2), 5).routed[1].clone();
+    assert_eq!(stated(&moe, LAYER.expert_neurons()), [Some(2), None]);
+    assert_eq!(stated(&moe, LAYER.expert_outputs()), [Some(2), Some(6)]);
+
+    // Nothing is known about a layer without experts, which no pass can run.
+    moe.routed.clear();
+    assert_eq!(stated(&moe, LAYER.expert_outputs()), [None, None]);
+}
+
+/// Listing the points of a layer whose weights were not loaded yet draws no parameter.
+#[test]
+fn the_catalog_leaves_parameters_uninitialized() {
+    let config = SparseMoeConfig::new(6, 7, 4, 2);
+    let moe = config.init::<TestBackend>(&Default::default()).unwrap();
+    let points = moe.activation_points(LAYER);
+    assert_eq!(points[3], LAYER.expert_neurons().info());
+    assert_eq!(points[3].size(Axis::Channel), Some(7));
+    assert_eq!(points[4].size(Axis::Channel), Some(6));
+    for expert in &moe.routed {
+        for projection in [&expert.gate_proj, &expert.up_proj, &expert.down_proj] {
+            assert!(!projection.weight.is_initialized());
+        }
+    }
+}
+
 /// Which half of an expert ran, on how many rows.
 type Call = (usize, &'static str, usize);
 
@@ -330,7 +401,7 @@ fn a_pass_does_only_the_work_that_was_asked_for() {
     assert_eq!(hooks.get(&neurons).unwrap().dims(), [2, 2, 2, 7]);
 }
 
-/// Half-precision layers keep every bit too, whichever way they round.
+/// Half-precision layers keep every bit too, whichever way they round, and count experts in F32.
 #[test]
 fn captures_keep_every_bit_in_half_precision() {
     for precision in [
@@ -356,6 +427,12 @@ fn captures_keep_every_bit_in_half_precision() {
             // `capture` compares every bit of the output with a pass without hooks.
             let values = capture(&moe, None, &input, None, &oracle);
             assert_eq!(values.outputs.extent(2), 3);
+
+            // F16 has no number for expert 2049, and BF16 none for expert 257.
+            let mut hooks = Hooks::new();
+            let ids = hooks.capture(LAYER.expert_ids());
+            run(&moe, None, &input, None, &mut hooks).unwrap();
+            assert_eq!(hooks.get(&ids).unwrap().dtype(), DType::F32);
         }
     }
 }
@@ -466,6 +543,91 @@ fn padding_takes_no_edit() {
     }
 }
 
+/// A mask alone hides the experts of padding from captures, and changes no bit of any result.
+#[test]
+fn a_mask_hides_padding_only_from_captures_of_experts() {
+    let mut config = SparseMoeConfig::new(6, 7, 5, 2);
+    config.shared_experts = 1;
+    let moe = sparse(&config, 47);
+    let input = states::<TestBackend>([2, 4, 6]);
+    let valid = [
+        vec![false, true, true, true],
+        vec![true, true, false, false],
+    ];
+    let mask = mask_from_rows(&valid);
+    let plain = moe.forward(input.clone()).unwrap();
+    let points = moe.activation_points(LAYER);
+    let mut hooks = Hooks::new();
+    let captures = points
+        .iter()
+        .map(|point| hooks.capture_dynamic(point.clone()))
+        .collect::<Vec<_>>();
+    let output = hooks.run(points, |hooks| {
+        moe.forward_with_hooks(input, Some(&mask), LAYER, hooks)
+    });
+    let output = output.unwrap();
+    for (seen, plain) in [
+        (output.hidden_state, plain.hidden_state),
+        (output.router_logits, plain.router_logits),
+        (output.selected_weights, plain.selected_weights),
+    ] {
+        assert_eq!(seen.into_data(), plain.into_data());
+    }
+    let experts = [output.selected_experts, plain.selected_experts];
+    let [seen, plain_experts] = experts.map(Tensor::into_data);
+    assert_eq!(seen, plain_experts);
+    assert_eq!(output.expert_token_counts, plain.expert_token_counts);
+
+    let hidden = [
+        LAYER.expert_ids().info(),
+        LAYER.expert_neurons().info(),
+        LAYER.expert_outputs().info(),
+    ];
+    for capture in captures {
+        let seen = hooks.get_dynamic(&capture).unwrap();
+        let values = if capture.point().rank() == 3 {
+            Host::read(seen.into_tensor::<3>().unwrap())
+        } else {
+            Host::read(seen.into_tensor::<4>().unwrap())
+        };
+        for (row, column) in [(0, 0), (1, 2), (1, 3)] {
+            let zero = values.at(&[row, column]).iter().all(|&x| x == 0.0);
+            let point = capture.point();
+            assert_eq!(zero, hidden.contains(point), "{}, row {row}", point.name);
+        }
+    }
+}
+
+/// A complete pass routes the scores that a capture shows, with zeros at padding.
+///
+/// The computed scores of padding differ in the last bit or in the sign of a zero between
+/// passes. Different experts would then get a padded token, and with it other numbers of
+/// rows, which changes how some backends round the rows of real tokens.
+#[test]
+fn padding_is_routed_by_the_scores_that_a_capture_shows() {
+    let moe = sparse(&SparseMoeConfig::new(6, 7, 5, 2), 46);
+    let input = states::<TestBackend>([2, 3, 6]);
+    let mask = mask_from_rows(&[vec![false, true, true], vec![true, true, false]]);
+    let point = LAYER.router_logits();
+    let padding = Padding::new(mask.as_tensor().clone());
+    let validity = vec![padding.validity(point.info()).unwrap()];
+    let mut hooks = Hooks::new();
+    let scores = hooks.capture(&point);
+    let output = hooks.run_with_validity(moe.activation_points(LAYER), validity, |hooks| {
+        let mut hooks = MoeHooks::new(hooks, LAYER, [2, 3], Some(&mask))?;
+        moe.forward_with_unit(input, None, Some(&mut hooks))
+    });
+    let output = output.unwrap();
+    let scores = hooks.get(&scores).unwrap();
+    assert_eq!(output.router_logits.into_data(), scores.clone().into_data());
+    let [first, second] = [[0, 0], [1, 2]].map(|[row, token]| {
+        let at = [row..row + 1, token..token + 1];
+        assert_eq!(floats(scores.clone().slice(at.clone())), [0.0; 5]);
+        output.selected_experts.clone().slice(at).into_data()
+    });
+    assert_eq!(first, second, "equal scores choose equal experts");
+}
+
 /// Edited scores choose other experts, and every later point shows these.
 #[test]
 fn edited_scores_choose_the_experts_that_all_points_show() {
@@ -540,6 +702,109 @@ fn neurons_need_experts_of_one_width() {
         error.contains("moe.expert_neurons") && error.contains("7 in expert 0, 9 in expert 1"),
         "{error}"
     );
+}
+
+/// The tokens of a pass, named by their columns.
+struct Packed {
+    /// Rows and columns of the pass.
+    shape: [usize; 2],
+    /// Number of every column that holds a token, counted text by text.
+    tokens: Tensor<TestBackend, 1, Int>,
+    /// How often rows moved to their columns, and back.
+    moves: [Cell<usize>; 2],
+}
+
+impl Packed {
+    /// Names the columns that `valid` marks.
+    fn new(valid: &[Vec<bool>]) -> Self {
+        let columns = valid.concat().into_iter().enumerate();
+        let tokens = columns.filter_map(|(column, valid)| valid.then_some(column as i32));
+        let tokens = tokens.collect::<Vec<_>>();
+        let data = TensorData::new(tokens.clone(), [tokens.len()]);
+        Self {
+            shape: [valid.len(), valid[0].len()],
+            tokens: Tensor::from_data(data, &Default::default()),
+            moves: Default::default(),
+        }
+    }
+
+    /// Takes the numbers of moves since the last call, to the columns and back.
+    fn moves(&self) -> [usize; 2] {
+        self.moves.each_ref().map(Cell::take)
+    }
+}
+
+impl PackedTokens<TestBackend> for Packed {
+    /// Returns the shape of the pass.
+    fn columns(&self) -> [usize; 2] {
+        self.shape
+    }
+
+    /// Adds the rows to zeros at their columns, and counts the move.
+    fn to_columns(&self, rows: Tensor<TestBackend, 2>) -> Result<Tensor<TestBackend, 3>> {
+        self.moves[0].set(self.moves[0].get() + 1);
+        let ([batch, tokens], [_, channels]) = (self.shape, rows.dims());
+        let place = (&rows.device(), rows.dtype());
+        let columns = Tensor::<TestBackend, 2>::zeros([batch * tokens, channels], place);
+        let columns = columns.select_assign(0, self.tokens.clone(), rows, IndexingUpdateOp::Add);
+        Ok(columns.reshape([batch, tokens, channels]))
+    }
+
+    /// Reads the columns that hold tokens, and counts the move.
+    fn to_rows(&self, columns: Tensor<TestBackend, 3>) -> Result<Tensor<TestBackend, 2>> {
+        self.moves[1].set(self.moves[1].get() + 1);
+        let [batch, tokens, channels] = columns.dims();
+        let columns = columns.reshape([batch * tokens, channels]);
+        Ok(columns.select(0, self.tokens.clone()))
+    }
+}
+
+/// Runs a sparse network like [`run`], but gives it no padding.
+///
+/// The network itself moves its input once and its output once.
+fn run_packed(
+    moe: &SparseMoe<TestBackend>,
+    input: &Tensor<TestBackend, 3>,
+    tokens: &Packed,
+    hooks: &mut Hooks<'_, TestBackend>,
+) -> Result<Tensor<TestBackend, 3>> {
+    let mut points = vec![LAYER.mlp_input().info()];
+    points.extend(moe.activation_points(LAYER));
+    points.push(LAYER.mlp_output().info());
+    hooks.run(points, |hooks| {
+        let input = hooks.apply(LAYER.mlp_input(), input.clone())?;
+        let rows = tokens.to_rows(input)?.unsqueeze::<3>();
+        let mut sparse = MoeHooks::packed(hooks, LAYER, tokens);
+        let output = moe.forward_with_unit(rows, None, Some(&mut sparse))?;
+        let output = tokens.to_columns(output.hidden_state.squeeze_dim(0))?;
+        hooks.apply(LAYER.mlp_output(), output)
+    })
+}
+
+/// Packed tokens move only for a point that something needs, and back only after an edit.
+#[test]
+fn packed_tokens_stay_where_nobody_looks() {
+    let moe = sparse(&SparseMoeConfig::new(6, 7, 5, 2), 48);
+    let input = states::<TestBackend>([2, 3, 6]);
+    let packed = Packed::new(&[vec![true, true, false], vec![true, false, false]]);
+    let moves = |register: &dyn Fn(&mut Hooks<'_, TestBackend>)| {
+        let mut hooks = Hooks::new();
+        register(&mut hooks);
+        run_packed(&moe, &input, &packed, &mut hooks).unwrap();
+        packed.moves()
+    };
+    let captured = |point: PointInfo| {
+        moves(&|hooks| {
+            let _values = hooks.capture_dynamic(point.clone());
+        })
+    };
+    let (scores, outputs) = (LAYER.router_logits(), LAYER.expert_outputs());
+    assert_eq!(moves(&|_| {}), [1, 1]);
+    assert_eq!(captured(LAYER.mlp_input().info()), [1, 1]);
+    assert_eq!(captured(scores.info()), [2, 1]);
+    assert_eq!(moves(&|hooks| hooks.edit(&scores, |x| x)), [2, 2]);
+    assert_eq!(captured(outputs.info()), [2, 1]);
+    assert_eq!(moves(&|hooks| hooks.edit(&outputs, |x| x)), [2, 2]);
 }
 
 /// Gradients at neurons and outputs are what edits along them do, zero at padding.
@@ -638,6 +903,52 @@ proptest! {
         let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(slots, true));
         let values = capture(&moe, None, &input, Some(&mask), &oracle);
         oracle.assert_matches(&values, &case.valid, TOLERANCE);
+    }
+
+    /// A layer that is given only tokens shows them as one that is given every column does,
+    /// and zero at padding. An edit has the same effect on both.
+    #[test]
+    fn packed_tokens_equal_padded_ones(case in random_layers(), token in 0_usize..5) {
+        prop_assume!(case.valid.concat().contains(&true));
+        let (experts, slots, seed) = case.layer;
+        let mut config = SparseMoeConfig::new(4, 3, experts, slots);
+        config.shared_experts = 1;
+        let moe = sparse::<TestBackend>(&config, seed);
+        let shape = [case.valid.len(), case.valid[0].len(), 4];
+        let states = case.states.iter().map(|&x| f32::from(x)).collect::<Vec<_>>();
+        let input = Tensor::from_data(TensorData::new(states, shape), &Default::default());
+        let packed = Packed::new(&case.valid);
+        let oracle = SparseLayer::of(LAYER, &moe, None, HostRouter::softmax(slots, true));
+
+        let plain = run_packed(&moe, &input, &packed, &mut Hooks::new()).unwrap();
+        let mut hooks = Hooks::new();
+        let captures = oracle.capture(&mut hooks);
+        let output = run_packed(&moe, &input, &packed, &mut hooks).unwrap();
+        assert_eq!(output.into_data(), plain.into_data());
+        let values = captures.read(&hooks);
+        oracle.assert_matches(&values, &case.valid, TOLERANCE);
+        let routing = [&values.scores, &values.ids, &values.weights];
+        let experts = [&values.neurons, &values.outputs, &values.routed];
+        for (index, valid) in case.valid.concat().into_iter().enumerate() {
+            let place = [index / shape[1], index % shape[1]];
+            let mut hosts = routing.iter().chain(&experts);
+            let zero = hosts.all(|host| host.at(&place).iter().all(|&x| x == 0.0));
+            assert!(valid || zero, "padding at {place:?}");
+        }
+
+        let mask = mask_from_rows(&case.valid);
+        let token = token % shape[1];
+        let points = moe.activation_points(LAYER);
+        for point in points.iter().filter(|point| !point.is_read_only()) {
+            let [mut alone, mut all] = [Hooks::new(), Hooks::new()];
+            halve_token(&mut alone, point, token);
+            halve_token(&mut all, point, token);
+            let alone = run_packed(&moe, &input, &packed, &mut alone).unwrap();
+            let all = run(&moe, None, &input, Some(&mask), &mut all).unwrap();
+            let [alone, all] = [alone, all].map(|output| floats(packed.to_rows(output).unwrap()));
+            let gap = max_gap(&alone, &all);
+            assert!(gap < 1e-5, "{}: {gap:e}", point.name);
+        }
     }
 
     /// Any routes, also an expert twice for one token, survive any split into blocks.

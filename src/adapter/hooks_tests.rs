@@ -5,23 +5,36 @@
 //! for others, also when every row of a batch has adapters of its own. They compare every
 //! capture, one edit of each kind, and complete generations of cached passes with what a
 //! single stateless pass gives.
+//!
+//! Quantized models take adapters and hooks as well. So the checks run again on a copy with
+//! packed matrices, and hooks must see in it what they see beside the same numbers in F32.
 
 use burn::tensor::Tensor;
 
 use super::{
     AdapterTargets, BaseWeights, RowScales,
-    test_support::{TestBackend, full_set, gap, gemma_config, llama_config, magnitude, prompt},
+    test_support::{
+        TestBackend, full_set, gap, gemma_config, gpt_oss_config, llama_config, magnitude,
+        nemotron_h_config, packed_matrices, prompt, qwen3_5_config, qwen3_moe_config,
+        unpacked_matrices,
+    },
 };
 use crate::{
     CausalLmInput, ForwardOptions,
     architecture::HookedCausalLanguageModel,
     intervention::{Hooks, Layer},
     models::{
+        deepseek_v2::model::tests_support::Design,
         gemma::GemmaForCausalLm,
+        gpt_oss::GptOssForCausalLm,
         llama::{LlamaForCausalLm, LlamaVariant},
+        nemotron_h::NemotronHForCausalLm,
+        qwen3_5::Qwen3_5ForCausalLm,
+        qwen3_moe::Qwen3MoeForCausalLm,
         shared::{
             hook_conformance::{
-                HookCase, assert_cached_hooks_conform, assert_generation_hooks_conform,
+                HookCase, assert_cached_hooks_conform, assert_every_split_conforms,
+                assert_generation_hooks_conform, assert_same_activations,
             },
             test_support::deterministic_parameters,
         },
@@ -46,12 +59,18 @@ where
         &[None, Some(3), Some(8), Some(5), Some(7), Some(4)],
         &[Some(6), Some(2), Some(9), Some(1), Some(4), Some(8)],
     ];
-    let uncompared = assert_cached_hooks_conform(&model, &HookCase::new(&rows, 4));
-    assert!(uncompared.is_empty(), "{uncompared:?}");
+    // The second row ends first, and the first goes on in passes of two columns.
+    let ended: [&[Option<i64>]; 2] = [rows[0], &[Some(6), Some(2), Some(9), Some(1), None, None]];
+    for case in [HookCase::new(&rows, 4), HookCase::new(&ended, 3).stepped(2)] {
+        let uncompared = assert_cached_hooks_conform(&model, &case);
+        assert!(uncompared.is_empty(), "{uncompared:?}");
+    }
     let prompts = [&rows[0][..4], &rows[1][..4]];
+    assert_every_split_conforms(&model, &prompts);
     let vocabulary = 32;
     let _lengths =
         assert_generation_hooks_conform(&model, &HookCase::new(&prompts, 4), 3, vocabulary);
+    check_packed_copy(&model, &HookCase::new(&rows, 4));
 
     let captured = |model: &M| {
         let mut hooks = Hooks::new();
@@ -70,6 +89,15 @@ where
     let allowed = 4e-5 * (1.0 + magnitude(adapted.clone()));
     assert!(gap(captured(&model), adapted.clone()) <= allowed);
     assert!(gap(captured(&base), adapted) > 100.0 * allowed);
+}
+
+/// Checks a copy of an adapted model with packed matrices, alone and against the numbers that
+/// its codes stand for.
+fn check_packed_copy<M: HookedCausalLanguageModel<TestBackend>>(model: &M, case: &HookCase) {
+    let packed = packed_matrices(model);
+    let uncompared = assert_cached_hooks_conform(&packed, case);
+    assert!(uncompared.is_empty(), "{uncompared:?}");
+    assert_same_activations(&packed, &unpacked_matrices(&packed), case);
 }
 
 /// Runs the adapted model with an edit in single heads and returns what every head adds,
@@ -142,6 +170,20 @@ fn single_heads_use_the_adapter_of_their_row() {
     );
 }
 
+/// Experts read tokens of several texts at once, and each token uses the adapters of its text.
+#[test]
+fn hooks_conform_in_an_adapted_qwen3_moe() {
+    let model = Qwen3MoeForCausalLm::init(qwen3_moe_config(), &Default::default());
+    check(deterministic_parameters(model.unwrap(), 11));
+}
+
+/// The same with learned sinks, a ring, and the clamped experts of gpt-oss.
+#[test]
+fn hooks_conform_in_an_adapted_gpt_oss() {
+    let model = GptOssForCausalLm::init(gpt_oss_config(), &Default::default());
+    check(deterministic_parameters(model.unwrap(), 11));
+}
+
 /// Hooks in the Llama family see and change adapted activations in every pass.
 #[test]
 fn hooks_conform_in_an_adapted_llama() {
@@ -149,9 +191,35 @@ fn hooks_conform_in_an_adapted_llama() {
     check(deterministic_parameters(model.unwrap(), 11));
 }
 
+/// Latent attention has adapters in both of its kernels and in what its cache expands.
+///
+/// The first edit of a key or a value makes the state expand the latents of all earlier
+/// tokens, with the adapter of each row.
+#[test]
+fn hooks_conform_in_an_adapted_deepseek() {
+    for design in Design::ALL {
+        check(design.model(11));
+    }
+}
+
 /// Hooks in Gemma, whose layers keep rings and complete caches, do so as well.
 #[test]
 fn hooks_conform_in_an_adapted_gemma() {
     let model = GemmaForCausalLm::init(gemma_config(), &Default::default());
+    check(deterministic_parameters(model.unwrap(), 11));
+}
+
+/// Hooks in Qwen3.5 see and change what adapters do inside a gated delta rule.
+#[test]
+fn hooks_conform_in_an_adapted_qwen3_5() {
+    let model = Qwen3_5ForCausalLm::init(qwen3_5_config(), &Default::default());
+    check(deterministic_parameters(model.unwrap(), 11));
+}
+
+/// Hooks in Nemotron-H do so inside Mamba-2 and in experts, which see the tokens of all rows
+/// in one list.
+#[test]
+fn hooks_conform_in_an_adapted_nemotron_h() {
+    let model = NemotronHForCausalLm::init(nemotron_h_config(), &Default::default());
     check(deterministic_parameters(model.unwrap(), 11));
 }

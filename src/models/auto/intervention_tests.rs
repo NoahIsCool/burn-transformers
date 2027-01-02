@@ -402,7 +402,18 @@ fn registry_declares_the_families_with_hook_implementations() {
         .filter(|family| family.supports_cached_hooks())
         .map(|family| family.model_type())
         .collect::<Vec<_>>();
-    assert_eq!(cached, ["llama", "gemma2"]);
+    assert_eq!(
+        cached,
+        [
+            "deepseek_v2",
+            "nemotron_h",
+            "qwen3_5_text",
+            "qwen3_moe",
+            "gpt_oss",
+            "llama",
+            "gemma2"
+        ]
+    );
 }
 
 /// A loaded bundle is itself a hooked and staged model, delegating to its model.

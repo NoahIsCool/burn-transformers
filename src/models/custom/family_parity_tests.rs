@@ -16,6 +16,9 @@
 //! `sqrt(d)` embedding scale, sandwich zero-centered norms, explicit score
 //! scale, attention and final logit soft caps, and sliding/global layers.
 //!
+//! The two graphs also show the same activations, and an edit of any of them
+//! leads to the same logits ([`assert_twins_conform`]).
+//!
 //! The comparison tolerance is `1e-5` absolute on logits of magnitude below
 //! about two: both graphs evaluate the same F32 operations, differing only in
 //! summation order (for example folded versus per-head attention matmuls).
@@ -36,7 +39,8 @@ use super::*;
 use crate::{
     CausalLmOutput,
     architecture::{
-        AttentionOptions, CrossAttentionSpec, DecoderLayerSpec, DenseFeedForwardSpec, Seq2SeqSpec,
+        AttentionOptions, CrossAttentionSpec, DecoderLayerSpec, DenseFeedForwardSpec,
+        HookedCausalLanguageModel, Seq2SeqSpec,
     },
     attention::ProjectionBias,
     models::{
@@ -48,6 +52,7 @@ use crate::{
         gpt_oss::{GptOssConfig, GptOssForCausalLm},
         qwen3_5::{Qwen3_5ForCausalLm, Qwen3_5LayerType, Qwen3_5TextConfig},
         qwen3_moe::{Qwen3MoeConfig, Qwen3MoeForCausalLm},
+        shared::hook_conformance::twins::assert_twins_conform,
         t5::{T5Config, T5FeedForwardProjection, T5ForConditionalGeneration},
     },
     moe::ScoringOrder,
@@ -150,8 +155,9 @@ fn all_logits() -> ForwardOptions {
     }
 }
 
-/// Requires two causal models to agree on every input and on one cached decode step.
-fn assert_causal_parity<F: CausalLanguageModel<TestBackend>>(
+/// Requires two causal models to agree on every input, on one cached decode step, and, where
+/// no token is padding, on every activation and edit.
+fn assert_causal_parity<F: HookedCausalLanguageModel<TestBackend>>(
     family: &F,
     custom: &ModularCausalLm<TestBackend>,
     device: &Device,
@@ -166,6 +172,9 @@ fn assert_causal_parity<F: CausalLanguageModel<TestBackend>>(
             &input,
         );
         actual.assert_approx_eq::<f32>(&expected, Tolerance::absolute(LOGIT_TOLERANCE));
+        if input.token_mask.is_none() {
+            assert_twins_conform(family, custom, &input, |output| output.logits);
+        }
     }
     let config = CacheConfig::new(2, 8).unwrap();
     let mut family_state = family.new_decode_state(config, 2, device).unwrap();
@@ -969,6 +978,11 @@ fn t5_encoder_decoder_matches_the_family() {
             Tolerance::absolute(LOGIT_TOLERANCE),
         );
     }
+    let unpadded = Seq2SeqInput {
+        encoder: inputs[0].clone(),
+        decoder: inputs[0].clone(),
+    };
+    assert_twins_conform(&family, &custom, &unpadded, |output| output.decoder.logits);
 }
 
 /// Qwen3.5: Gated DeltaNet then sigmoid-gated attention, with zero-centered RMS norms.

@@ -41,14 +41,18 @@
 
 use core::ops::Range;
 
-use burn::tensor::{Bool, Tensor, backend::Backend};
+use burn::tensor::backend::Backend;
 
 use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
     architecture::{HookedModel, StagedModel},
     experiment::{ExecutionContext, HiddenState},
-    intervention::{Component, Hooks, Layer, Padding, PointInfo, PointValidity, Stack},
-    models::shared::{patterns::with_attention_patterns, validate_input},
+    intervention::{Component, Hooks, Layer, PointInfo, Stack},
+    models::shared::{
+        padding::{padding_validity, run_padded},
+        patterns::{reject_nested_attentions, with_attention_patterns},
+        validate_input,
+    },
 };
 
 use super::{
@@ -183,53 +187,17 @@ pub(crate) fn forward_with_hooks<B: Backend, G: DecoderGraph<B>>(
     options: &ForwardOptions,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<CausalLmOutput<B>> {
-    let mask = input.token_mask.as_ref().map(|mask| mask.as_tensor());
-    let validity = padding_validity(graph, mask, hooks)?;
+    let validity = padding_validity(
+        || activation_points(graph),
+        input.token_mask.as_ref(),
+        &graph.parameter_device(),
+        hooks,
+    )?;
     hooks.run_with_validity(activation_points(graph), validity, |hooks| {
         reject_nested_attentions(options)?;
         let backbone = backbone(graph, &input, options.hidden_states, hooks)?;
         finish(graph, input, options, backbone)
     })
-}
-
-/// Refuses `options.attentions` in a pass whose hooks belong to the caller.
-///
-/// # Errors
-///
-/// Returns [`Error::BackendCapability`] when attention output is requested.
-pub(crate) fn reject_nested_attentions(options: &ForwardOptions) -> Result<()> {
-    if options.attentions {
-        return Err(Error::BackendCapability(
-            "request attention probabilities through the attention.pattern hook point inside a hooked pass".into(),
-        ));
-    }
-    Ok(())
-}
-
-/// Declares the padding of the points that an action reads.
-///
-/// Their axes say which entries belong to a padded token, and for an attention matrix
-/// to a padded query or key. The other points keep what the model computed: a mask
-/// costs time, makes attention materialize a matrix that nobody reads, and would hand
-/// an added layer exact zeros. A malformed mask declares nothing, so that input
-/// validation reports it inside the scope.
-fn padding_validity<B: Backend, G: DecoderGraph<B>>(
-    graph: &G,
-    mask: Option<&Tensor<B, 2, Bool>>,
-    hooks: &Hooks<'_, B>,
-) -> Result<Vec<PointValidity<B>>> {
-    let Some(mask) = mask else {
-        return Ok(Vec::new());
-    };
-    if hooks.is_empty() || mask.dims().contains(&0) || mask.device() != graph.parameter_device() {
-        return Ok(Vec::new());
-    }
-    let padding = Padding::new(mask.clone().int().bool());
-    activation_points(graph)
-        .into_iter()
-        .filter(|point| hooks.is_requested(point.clone()))
-        .map(|point| padding.validity(point))
-        .collect()
 }
 
 // The shared staged entry points.
@@ -244,8 +212,9 @@ pub(crate) fn embed_with_hooks<B: Backend, G: DecoderGraph<B>>(
     input: CausalLmInput<B>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<HiddenState<B>> {
-    hooks.run(vec![embedding_point(graph)], |hooks| {
-        let device = graph.parameter_device();
+    let device = graph.parameter_device();
+    let (points, mask) = (vec![embedding_point(graph)], input.token_mask.clone());
+    run_padded(points, mask, &device, hooks, |hooks| {
         let validated = validate_input(&input, &device, &graph.input_contract())?;
         let positions = validated.require_positions(G::LABELS.inputs.position_ids)?;
         let hidden = hooks.apply(Stack::Decoder.embedding(), graph.embed(input.token_ids))?;
@@ -285,7 +254,8 @@ pub(crate) fn run_layers_with_hooks<B: Backend, G: DecoderGraph<B>>(
         .filter_map(|index| blocks.get(index).map(|block| (index, block)))
         .flat_map(|(index, block)| block.block_points(index))
         .collect();
-    hooks.run(points, |hooks| {
+    let (mask, device) = (state.context.token_mask.clone(), graph.parameter_device());
+    run_padded(points, mask, &device, hooks, |hooks| {
         validate_staged_state(graph, &state)?;
         state.validate_range(range.clone(), blocks.len())?;
         let context = &state.context;
@@ -326,7 +296,9 @@ pub(crate) fn normalize_with_hooks<B: Backend, G: DecoderGraph<B>>(
     mut state: HiddenState<B>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<HiddenState<B>> {
-    hooks.run(final_points(graph).to_vec(), |hooks| {
+    let points = final_points(graph).to_vec();
+    let (mask, device) = (state.context.token_mask.clone(), graph.parameter_device());
+    run_padded(points, mask, &device, hooks, |hooks| {
         validate_staged_state(graph, &state)?;
         state.ensure_raw(G::LABELS.field("normalize"))?;
         state.hidden = normalize_final(graph, state.hidden, hooks)?;

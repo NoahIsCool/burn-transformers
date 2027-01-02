@@ -16,6 +16,9 @@
 //!   bytes `width * layers * scalar_bytes` (saturated at `usize::MAX`, and
 //!   exact with `total = batch * capacity * per_token` whenever the cache has
 //!   a row and a slot), which the decode state stores as its byte accessors;
+//! * `first_edited_after` and `first_edited_within` keep a lower bound on the
+//!   edited slots of a row (`bounds_edits`) through appended passes and removed
+//!   tokens, and give it up only when no edited slot is left;
 //!
 //! the ordered tensor lists of both checkpoint contracts,
 //! `src/models/{deepseek_v2,muse_glimmer}/checkpoint/inventory.rs`:

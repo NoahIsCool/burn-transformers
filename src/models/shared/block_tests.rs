@@ -9,10 +9,12 @@ use burn::{
     backend::Flex,
     tensor::{Bool, Int, Tensor, TensorData},
 };
+use proptest::prelude::*;
 
 use super::*;
 use crate::{
     CausalLmInput, TokenMask,
+    intervention::{Hooks, Layer},
     models::shared::{EmptyRows, InputNames, StatefulContract, prepare_stateful_rows},
 };
 
@@ -29,15 +31,15 @@ type TestBackend = Flex<f32, i32>;
 /// Vocabulary bound of the fixtures; every valid token is below it.
 const VOCABULARY: usize = 32;
 
-/// Plans `tokens` under `mask` appended at `baselines`, as a decode step would.
+/// Validates `tokens` under `mask` appended at `baselines`, as a decode step would.
 ///
 /// Masked columns are never validated, so they may hold any sentinel.
-fn plan(
+fn prepare(
     tokens: Vec<i32>,
     mask: Vec<bool>,
     shape: [usize; 2],
     baselines: &[usize],
-) -> (Option<BlockLayout<TestBackend>>, CausalLmInput<TestBackend>) {
+) -> (StatefulRows, CausalLmInput<TestBackend>) {
     let device = Default::default();
     let input = CausalLmInput {
         token_ids: Tensor::<TestBackend, 2, Int>::from_data(
@@ -64,7 +66,19 @@ fn plan(
         },
     )
     .expect("valid columns pass validation");
-    (BlockLayout::new(&rows, baselines, &device).unwrap(), input)
+    (rows, input)
+}
+
+/// Plans the block of [`prepare`].
+fn plan(
+    tokens: Vec<i32>,
+    mask: Vec<bool>,
+    shape: [usize; 2],
+    baselines: &[usize],
+) -> (Option<BlockLayout<TestBackend>>, CausalLmInput<TestBackend>) {
+    let (rows, input) = prepare(tokens, mask, shape, baselines);
+    let layout = BlockLayout::new(&rows, baselines, &Default::default()).unwrap();
+    (layout, input)
 }
 
 /// Reads an integer `[B, T]` tensor back as rows.
@@ -190,6 +204,86 @@ fn scatter_restores_columns_with_exact_zero_padding() {
         restored,
         [0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 11.0, 11.0, 0.0, 0.0, 0.0, 0.0]
     );
+}
+
+/// Entries without a token become zero whatever they hold, and those of tokens keep every bit.
+#[test]
+fn padding_entries_are_zeroed_even_if_they_are_not_numbers() {
+    let device = Default::default();
+    let block = |values: [f32; 8]| {
+        Tensor::<TestBackend, 3>::from_data(TensorData::new(values.to_vec(), [2, 2, 2]), &device)
+    };
+    let host = |tensor: Tensor<TestBackend, 3>| tensor.into_data().to_vec::<f32>().unwrap();
+    // The first row holds one token and the second one two.
+    let (layout, _) = plan(
+        vec![5, 0, 6, 7],
+        vec![true, false, true, true],
+        [2, 2],
+        &[0, 0],
+    );
+    let entries = block([1.0, f32::MIN, f32::NAN, f32::INFINITY, 4.0, 5.0, 6.0, 7.0]);
+    let zeroed = layout.expect("active rows").zero_padding(entries);
+    assert_eq!(host(zeroed), [1.0, f32::MIN, 0.0, 0.0, 4.0, 5.0, 6.0, 7.0]);
+
+    let (dense, _) = plan(vec![5, 1, 6, 7], vec![true; 4], [2, 2], &[0, 0]);
+    let entries = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0];
+    let kept = dense.expect("active rows").zero_padding(block(entries));
+    assert_eq!(host(kept), entries);
+}
+
+/// Draws the mask of up to three rows and five columns, and what every row has cached.
+fn ragged_rows() -> impl Strategy<Value = (Vec<Vec<bool>>, Vec<usize>)> {
+    (1_usize..=3, 1_usize..=5).prop_flat_map(|(batch, sequence)| {
+        (
+            prop::collection::vec(prop::collection::vec(any::<bool>(), sequence), batch),
+            prop::collection::vec(0_usize..9, batch),
+        )
+    })
+}
+
+proptest! {
+    /// Hooks see the input columns, however a block packs its tokens.
+    ///
+    /// What they capture is what `scatter` restores, zeros at padding included. An edit of
+    /// one column reaches the entry that holds its token, and nothing where it is padding.
+    #[test]
+    fn hooks_address_the_columns_of_a_packed_block((mask, baselines) in ragged_rows()) {
+        let shape = [mask.len(), mask[0].len()];
+        let device = Default::default();
+        let tokens = vec![1; shape[0] * shape[1]];
+        let (rows, _) = prepare(tokens, mask.concat(), shape, &baselines);
+        let Some(layout) = BlockLayout::<TestBackend>::new(&rows, &baselines, &device).unwrap()
+        else {
+            return Ok(());
+        };
+        let extents = [shape[0], layout.block(), 2];
+        let numbers = (1..=extents.iter().product::<usize>() as i64).map(|number| number as f32);
+        let block = TensorData::new(numbers.collect::<Vec<_>>(), extents);
+        let block = Tensor::<TestBackend, 3>::from_data(block, &device);
+        let host = |tensor: Tensor<TestBackend, 3>| tensor.into_data().to_vec::<f32>().unwrap();
+        let point = Layer::decoder(0).residual_pre();
+        let expected = host(layout.scatter(block.clone()));
+        for edited in 0..shape[1] {
+            let mut hooks = Hooks::new();
+            let seen = hooks.capture(&point);
+            hooks.edit(point.tokens(edited..edited + 1), |entry| entry + 100.0);
+            let returned = hooks
+                .run_pass(
+                    || vec![point.info()],
+                    || layout.pass_layout(&rows, &baselines, &device),
+                    |hooks| hooks.apply(point.clone(), block.clone()),
+                )
+                .unwrap();
+            prop_assert_eq!(host(hooks.get(&seen).unwrap()), expected.clone());
+            let returned = host(layout.scatter(returned));
+            for (index, (&returned, &expected)) in returned.iter().zip(&expected).enumerate() {
+                let column = index / 2 % shape[1];
+                let is_edited = column == edited && mask[index / 2 / shape[1]][column];
+                let expected = expected + if is_edited { 100.0 } else { 0.0 };
+                prop_assert_eq!(returned, expected, "column {}, edited {}", column, edited);
+            }
+        }
+    }
 }
 
 /// Cursors whose appended extent overflows `usize` are a configuration error, not a wrap.

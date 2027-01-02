@@ -1,9 +1,11 @@
 //! Added layers in every registered family, in the families without a registry entry, and in T5.
 //!
-//! The tests of [`crate::extension`] look closely at Llama and Gemma, whose cached
-//! passes run layers. These hold the rules that do not depend on a family against all of
-//! them: wrapping changes nothing, an inserted layer computes what an edit computes,
-//! and a family that cannot run layers in cached passes says so before a prompt is read.
+//! The tests of [`crate::extension`] look closely at Llama and Gemma, and every family
+//! whose cached passes run layers checks them in its `hooked_decode_tests`. These hold the
+//! rules that do not depend on a family against all of them: wrapping changes nothing, an
+//! inserted layer computes what an edit computes, only a replaced attention costs the
+//! attention patterns, and a family that cannot run layers in cached passes says so before a
+//! prompt is read.
 
 use std::sync::{Arc, Mutex};
 
@@ -22,6 +24,7 @@ use crate::{
     models::{
         gpt_neox::{GptNeoXConfig, GptNeoXForCausalLm},
         gpt2::{Gpt2Config, Gpt2ForCausalLm},
+        shared::hook_conformance::{HookCase, assert_policies_conform, assert_stages_conform},
         t5::{T5Encoder, T5EncoderRecipe, T5ForConditionalGeneration},
     },
 };
@@ -279,6 +282,83 @@ fn attentions_of_a_model_without_patterns_are_an_error() {
     assert!(reason.contains("lists no attention patterns"), "{reason}");
 }
 
+/// Only a layer in the place of an attention costs an extended model its attention patterns.
+///
+/// A hybrid also has recurrences, which have no pattern, and blocks without any mixer. Every
+/// component of every family is replaced once, and the result extended once more.
+#[test]
+fn attentions_are_refused_only_where_an_attention_was_replaced() {
+    /// Requires `patterns` as attentions of complete and cached passes, or a refusal.
+    fn assert_attentions<M: HookedCausalLanguageModel<TestBackend>>(
+        context: &str,
+        model: &M,
+        patterns: &[PointInfo],
+        refused: bool,
+    ) {
+        let options = ForwardOptions {
+            attentions: true,
+            ..ForwardOptions::default()
+        };
+        let input = || registry_tokens([[1, 2, 3], [4, 5, 6]], &Default::default());
+        let cache = CacheConfig::new(2, 5).unwrap();
+        let state = model.new_decode_state_for(cache, &Default::default());
+        let outputs = [
+            model.forward(input(), &options),
+            model.prefill(input(), &mut state.unwrap(), &options),
+        ];
+        if refused {
+            for output in outputs {
+                let Err(Error::BackendCapability(reason)) = output else {
+                    panic!("{context}: expected a capability error, found {output:?}");
+                };
+                assert!(reason.contains("of every block"), "{context}: {reason}");
+            }
+            return;
+        }
+        let mut hooks = Hooks::new();
+        let captures = patterns.iter().cloned();
+        let captures = captures.map(|point| hooks.capture_dynamic(point));
+        let captures = captures.collect::<Vec<_>>();
+        model
+            .forward_with_hooks(input(), &ForwardOptions::default(), &mut hooks)
+            .unwrap();
+        for output in outputs {
+            let attentions = output.expect(context).attentions;
+            assert_eq!(attentions.len(), captures.len(), "{context}");
+            for (attention, capture) in attentions.into_iter().zip(&captures) {
+                let expected = hooks.get_dynamic(capture).unwrap();
+                let expected = expected.into_tensor::<4>().unwrap();
+                assert_eq!(attention.dims(), expected.dims(), "{context}");
+                let gap = max_difference(attention.flatten(1, 2), expected.flatten(1, 2));
+                assert!(gap < 1e-5, "{context}: {gap}");
+            }
+        }
+    }
+    let (mut kept, mut lost) = (Vec::new(), Vec::new());
+    for (family, model) in families() {
+        let mut patterns = model.activation_points().unwrap();
+        patterns.retain(|point| point.name.ends_with(".attention.pattern"));
+        for component in HookedModel::components(&model).unwrap() {
+            let refused = patterns.iter().any(|pattern| component.contains(pattern));
+            let context = format!("{} without {component}", family.model_type());
+            let mut extended = extendable(model.clone());
+            extended.replace(component, BEND).unwrap();
+            assert_attentions(&context, &extended, &patterns, refused);
+            assert_attentions(&context, &extendable(extended), &patterns, refused);
+            if refused { &mut lost } else { &mut kept }.push(context);
+        }
+    }
+    // Both kinds occur, and a recurrence is among those that leave every pattern in place.
+    for (places, expected) in [
+        (&lost, "qwen3_5_text without decoder.layers.1.attention"),
+        (&kept, "qwen3_5_text without decoder.layers.0.attention"),
+        (&kept, "nemotron_h without decoder.layers.0.attention"),
+        (&kept, "nemotron_h without decoder.layers.2.block"),
+    ] {
+        assert!(places.iter().any(|place| place == expected), "{places:?}");
+    }
+}
+
 /// Text that a loaded bundle generates goes through the layers of its model.
 #[cfg(feature = "tokenizers")]
 #[test]
@@ -348,6 +428,15 @@ fn padded_rows() -> CausalLmInput<TestBackend> {
         [[0, 7, 8, 5], [12, 5, 0, 0]],
         [[false, true, true, true], [true, true, false, false]],
     )
+}
+
+/// Two rows for a check of the shared contract, one with padding before and between its tokens.
+fn rows_with_holes() -> HookCase {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(7), Some(8), None, Some(5)],
+        &[12, 5, 3, 9, 1].map(Some),
+    ];
+    HookCase::new(&rows, 5)
 }
 
 /// Rows of tokens with a mask.
@@ -695,6 +784,27 @@ fn policies_reach_added_layers_in_every_family() {
     assert_policies_reach_added_layers("gpt_neox", neox, refusal);
 }
 
+/// A policy of a staged run shapes the attention of any block as documented, in every family.
+///
+/// Muse Glimmer has tests of its own, because it does not show its attention matrices.
+#[test]
+fn staged_policies_conform_in_every_family() {
+    let others = families().filter(|(family, _)| *family != AutoCausalConfig::MuseGlimmer);
+    for (family, model) in others {
+        eprintln!("{}", family.model_type());
+        assert_policies_conform(&model, &rows_with_holes());
+    }
+}
+
+/// Stages show and edit every point as the complete pass does, in every family.
+#[test]
+fn stages_conform_in_every_family() {
+    for (family, model) in families() {
+        eprintln!("{}", family.model_type());
+        assert_stages_conform(&model, &rows_with_holes());
+    }
+}
+
 /// An encoder has no window: its tokens see later ones, from which nothing counts back.
 ///
 /// A policy of a staged run takes the place of the window.
@@ -913,7 +1023,13 @@ fn padding_of_captures_is_zero_only_where_the_guide_says_so() {
     for (family, model) in families() {
         let masked = matches!(
             family,
-            AutoCausalConfig::Llama | AutoCausalConfig::Gemma | AutoCausalConfig::GptOss
+            AutoCausalConfig::Llama
+                | AutoCausalConfig::Gemma
+                | AutoCausalConfig::Qwen3Moe
+                | AutoCausalConfig::GptOss
+                | AutoCausalConfig::NemotronH
+                | AutoCausalConfig::DeepseekV2
+                | AutoCausalConfig::Qwen3_5
         );
         let unmasked = unmasked_points(&model, input());
         let name = family.model_type();

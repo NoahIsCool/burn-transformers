@@ -84,7 +84,7 @@ use crate::{
         RouterScoring, RoutingPolicy, ScoringOrder, SparseMoe, SparseMoeConfig, SparseMoeOutput,
         dispatch_routed_experts,
         experts::GatedExperts,
-        hooks::{MoeHooks, branches, route, sparse_points},
+        hooks::{MoeHooks, branches, route, sized_sparse_points},
         router_logits,
     },
     projection::rows::flattened_rows,
@@ -109,6 +109,25 @@ pub(super) struct DeepseekMoeOutput<B: Backend> {
     pub(super) hidden_state: Tensor<B, 3>,
     /// Routing choices and accounting retained for optional diagnostics.
     pub(super) routed: SparseMoeOutput<B>,
+}
+
+/// What a router chose for every token of a pass, as far as its diagnostics need it.
+#[derive(Clone, Debug)]
+pub(super) struct Routes<B: Backend> {
+    /// Scores before scoring function and selection, F32 `[batch, token, expert]`.
+    pub(super) logits: Tensor<B, 3>,
+    /// Experts that ran, `[batch, token, K]`.
+    pub(super) experts: Tensor<B, 3, Int>,
+}
+
+impl<B: Backend> From<SparseMoeOutput<B>> for Routes<B> {
+    /// Keeps the scores and the choice, and releases the rest.
+    fn from(output: SparseMoeOutput<B>) -> Self {
+        Self {
+            logits: output.router_logits,
+            experts: output.selected_experts,
+        }
+    }
 }
 
 /// DeepSeek's top-k routed bank plus one widened shared SwiGLU network.
@@ -250,7 +269,8 @@ impl<B: Backend> DeepseekV2Moe<B> {
     /// weights; [`Layer::routed_output`] and [`Layer::shared_output`] are the
     /// two branch outputs before they are added. `token_mask` marks the tokens
     /// of `input`; at the others, which are padding, the points of the experts
-    /// read zero. Call inside the caller's [`Hooks::run`] scope.
+    /// read zero. Call inside the caller's [`Hooks::run`] scope. Without hooks this is
+    /// [`Self::forward`].
     ///
     /// # Errors
     ///
@@ -262,6 +282,9 @@ impl<B: Backend> DeepseekV2Moe<B> {
         layer: Layer,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<DeepseekMoeOutput<B>> {
+        if !hooks.has_work() {
+            return self.forward(input);
+        }
         let [batch, sequence, _] = input.dims();
         let mut hooks = MoeHooks::new(hooks, layer, [batch, sequence], token_mask)?;
         self.forward_inner(input, Some(&mut hooks))
@@ -292,7 +315,7 @@ impl<B: Backend> DeepseekV2Moe<B> {
         })?;
         let input_dtype = input.dtype();
         let token_rows = flattened_rows(&self.routed.routed, [batch, sequence], &input.device());
-        let flat_input = input.clone().reshape([tokens, hidden]);
+        let flat_input = layout::reshape(input.clone(), [tokens, hidden]);
         let logits = router_logits(
             input.clone(),
             &self.routed.router,
@@ -301,7 +324,7 @@ impl<B: Backend> DeepseekV2Moe<B> {
         let (logits, decision) = route(
             hooks.as_deref_mut(),
             &self.routed.router_config(),
-            logits.reshape([tokens, experts]),
+            layout::reshape(logits, [tokens, experts]),
             self.routed.correction_bias.as_ref().map(Param::val),
         )?;
         // The reference keeps weighted expert contributions and their sum in
@@ -320,19 +343,17 @@ impl<B: Backend> DeepseekV2Moe<B> {
             RoutedExpertPrecision::uniform(ROUTER_DTYPE),
             hooks.as_deref_mut(),
         )?;
-        let routed_hidden = dispatch
-            .hidden_state
-            .cast(input_dtype)
-            .reshape([batch, sequence, hidden]);
+        let routed_hidden = dispatch.hidden_state.cast(input_dtype);
+        let routed_hidden = layout::reshape(routed_hidden, [batch, sequence, hidden]);
         let shared_hidden = self.shared_experts.forward(input)?;
         let [routed_hidden, shared_hidden] = branches(hooks, routed_hidden, shared_hidden)?;
         Ok(DeepseekMoeOutput {
             hidden_state: routed_hidden.clone() + shared_hidden,
             routed: SparseMoeOutput {
                 hidden_state: routed_hidden,
-                router_logits: logits.reshape([batch, sequence, experts]),
-                selected_experts: decision.experts.reshape([batch, sequence, top_k]),
-                selected_weights: decision.weights.reshape([batch, sequence, top_k]),
+                router_logits: layout::reshape(logits, [batch, sequence, experts]),
+                selected_experts: layout::reshape(decision.experts, [batch, sequence, top_k]),
+                selected_weights: layout::reshape(decision.weights, [batch, sequence, top_k]),
                 expert_token_counts: dispatch.expert_token_counts,
                 evaluated_experts: dispatch.evaluated_experts,
             },
@@ -341,33 +362,39 @@ impl<B: Backend> DeepseekV2Moe<B> {
 
     /// Lists the points of the block in emission order: those of the router and
     /// the routed experts, their sum, and the output of the shared network.
-    pub(super) fn activation_points(layer: Layer) -> Vec<PointInfo> {
-        sparse_points(layer, true)
+    ///
+    /// Each states the extents that the block fixes: its experts, how many of them run
+    /// for a token, their neurons, and the width of what they write.
+    pub(super) fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
+        let experts = GatedExperts {
+            experts: &self.routed.routed,
+            unit: None,
+        };
+        let (slots, width) = (self.routed.experts_per_token, self.routed.hidden_size);
+        sized_sparse_points(layer, true, &experts, slots, width)
     }
 }
 
 /// Produces router diagnostics with DeepSeek's configured auxiliary-loss semantics.
 ///
-/// `router_logits` is `[batch, token, expert]` (F32) and `selected` the
-/// routed expert IDs `[batch, token, K]`; `mask` (`true` = valid) excludes
-/// padding from the loss while logits are reported unchanged. The loss is
-/// [`auxiliary_loss`] multiplied by `aux_loss_alpha`.
+/// `mask` (`true` = valid) excludes padding from the loss while logits are reported
+/// unchanged. The loss is [`auxiliary_loss`] multiplied by `aux_loss_alpha`.
 ///
 /// # Errors
 ///
 /// Returns the shape errors of [`auxiliary_loss`].
 pub(super) fn router_diagnostics<B: Backend>(
-    router_logits: Tensor<B, 3>,
-    selected: Tensor<B, 3, Int>,
+    routes: Routes<B>,
     mask: Option<&TokenMask<B>>,
     options: &ForwardOptions,
     config: &DeepseekV2Config,
 ) -> Result<RouterDiagnostics<B>> {
+    let Routes { logits, experts } = routes;
     let auxiliary = if options.auxiliary_losses {
         Some(
             auxiliary_loss(
-                router_logits.clone(),
-                selected,
+                logits.clone(),
+                experts,
                 mask,
                 scoring_function(config.scoring_func),
                 config.seq_aux,
@@ -377,7 +404,7 @@ pub(super) fn router_diagnostics<B: Backend>(
         None
     };
     Ok(RouterDiagnostics {
-        logits: options.router_logits.then_some(router_logits),
+        logits: options.router_logits.then_some(logits),
         load_balancing_loss: auxiliary,
         z_loss: None,
     })
@@ -474,9 +501,9 @@ pub(super) fn auxiliary_loss<B: Backend>(
         None => (assignments, probabilities),
     };
     // count[b, e]: selections of expert e by row b's valid tokens.
-    let counts = assignments.sum_dim(1).sum_dim(2).reshape([batch, experts]);
+    let counts = layout::reshape(assignments.sum_dim(1).sum_dim(2), [batch, experts]);
     // mass[b, e]: summed probability of expert e over row b's valid tokens.
-    let mass = probabilities.sum_dim(1).reshape([batch, experts]);
+    let mass = layout::reshape(probabilities.sum_dim(1), [batch, experts]);
     let experts = experts as f64;
     let top_k = top_k as f64;
     let tokens = valid.sum_dim(1).reshape([batch, 1]);

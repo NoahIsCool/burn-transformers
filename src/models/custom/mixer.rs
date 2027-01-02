@@ -283,9 +283,7 @@ impl<B: Backend> ModularMla<B> {
             hooks,
         )?;
         if let Some(rope) = self.rope {
-            let angles = pass.rotary_angles(rope)?;
-            (projection.query_rotary, projection.rotated_key) =
-                apply_rotary(projection.query_rotary, projection.rotated_key, &angles)?;
+            projection = projection.with_angles(&pass.rotary_angles(rope)?)?;
         }
         let position_bias = self
             .relative_bias
@@ -351,8 +349,12 @@ impl<B: Backend> ModularDifferential<B> {
         hidden: Tensor<B, 3>,
         pass: &StackPass<'_, B>,
         layer: Layer,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<Tensor<B, 3>> {
-        let mut projection = self.attention.project_self(hidden)?;
+        let points = layer.self_attention();
+        let mut projection =
+            self.attention
+                .project_with_hooks(hidden.clone(), hidden, points, hooks)?;
         if let Some(rope) = self.rope {
             let angles = pass.rotary_angles(rope)?;
             (projection.query, projection.key) =
@@ -364,9 +366,13 @@ impl<B: Backend> ModularDifferential<B> {
                 "differential attention has no additive score-bias input".into(),
             ));
         }
-        let output = self
-            .attention
-            .attend(projection, inputs.mask, inputs.causal)?;
+        let output = self.attention.attend_with_hooks(
+            projection,
+            inputs.mask,
+            inputs.causal,
+            points,
+            hooks,
+        )?;
         Ok(zero_padded_queries(output, pass.token_mask()))
     }
 }
@@ -465,15 +471,16 @@ impl<B: Backend> ModularMixer<B> {
     /// Lists the points between the mixer's input and output, in emission order.
     ///
     /// Attention emits its projections, latents, and matrices, and a recurrent mixer what its
-    /// recurrence reads and returns ([`Layer::recurrence`]). Differential attention exposes
-    /// only the surrounding mixer points.
+    /// recurrence reads and returns ([`Layer::recurrence`]).
     pub(super) fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
         match self {
             Self::Attention(attention) => attention.activation_points(layer.self_attention()),
             Self::Mla(mla) => mla.attention.activation_points(layer.self_attention()),
             Self::DeltaNet(delta) => delta.activation_points(layer.recurrence()),
             Self::Mamba2(mamba) => mamba.activation_points(layer.recurrence()),
-            Self::Differential(_) => Vec::new(),
+            Self::Differential(differential) => differential
+                .attention
+                .activation_points(layer.self_attention()),
         }
     }
 
@@ -497,7 +504,7 @@ impl<B: Backend> ModularMixer<B> {
         match self {
             Self::Attention(attention) => attention.forward_self(hidden, pass, layer, hooks),
             Self::Mla(mla) => mla.forward(hidden, pass, layer, hooks),
-            Self::Differential(differential) => differential.forward(hidden, pass, layer),
+            Self::Differential(differential) => differential.forward(hidden, pass, layer, hooks),
             Self::DeltaNet(delta) => {
                 delta.forward_with_hooks(hidden, pass.token_mask(), layer.recurrence(), hooks)
             }

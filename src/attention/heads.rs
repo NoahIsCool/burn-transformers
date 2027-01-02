@@ -40,6 +40,12 @@
 //! every batch row `b` is another matrix in each row, `g_b D U`. Its factors are split
 //! instead: head `h` owns columns of `U` in `W_Q` and rows of `D` in `W_O`, and
 //! `g_b (c_h D[h]) U` never forms a matrix of the projection's size.
+//!
+//! # Other layers
+//!
+//! [`emit_head_inputs`] and [`emit_head_outputs`] do this for any layer whose heads lie
+//! side by side in its matrices. Latent attention ([`crate::mla`]) uses them, although a
+//! norm and a second matrix stand between the state and its heads.
 
 use burn::tensor::{DType, Tensor, backend::Backend};
 
@@ -319,72 +325,153 @@ impl<B: Backend> GroupedQueryAttention<B> {
         }
         Ok(weights)
     }
+}
 
-    /// Emits what every head adds to the output and applies what edits make of it.
-    ///
-    /// `context` is `[batch, head, token, width]` after the output gate, and `output`
-    /// its projection for all heads, `[batch, token, channel]`. A pass may compute the context
-    /// for another point alone. It then leaves the head outputs out and tells their shape.
-    pub(super) fn emit_head_outputs(
-        &self,
-        context: Tensor<B, 4>,
-        output: Tensor<B, 3>,
-        points: AttentionPoints,
-        hooks: &mut Hooks<'_, B>,
-    ) -> Result<Tensor<B, 3>> {
-        let point = points.head_output();
-        let dtype = context.dtype();
-        if !hooks.needs_point(point.info()) {
-            let [batch, heads, tokens, _] = context.dims();
-            let shape = [batch, heads, tokens, self.hidden_size];
-            hooks.skip_point(point, shape, dtype, &context.device())?;
-            return Ok(output);
-        }
-        let changes = hooks.is_edited(point.info());
-        let heads = HeadProducts::of_output(&self.o_proj, self.query_heads, dtype)?;
-        let outputs = heads.multiply(context)?;
-        let read = hooks.apply(point, outputs.clone())?;
-        if !changes {
-            return Ok(output);
-        }
-        let change = read.cast(DType::F32) - outputs.cast(DType::F32);
-        Ok((output.cast(DType::F32) + change.sum_dim(1).squeeze_dim(1)).cast(dtype))
+/// What the heads of a layer read, if an action may have changed it for some of them.
+pub(crate) struct HeadInputs<B: Backend> {
+    /// The states that every head reads now, `[batch, head, token, channel]`.
+    pub(crate) read: Tensor<B, 4>,
+    /// The states that the model computed, which are the same for every head.
+    pub(crate) computed: Tensor<B, 4>,
+}
+
+impl<B: Backend> HeadInputs<B> {
+    /// Returns `x'_h − x` in F32, exactly zero where nobody edited anything.
+    pub(crate) fn difference(self) -> Tensor<B, 4> {
+        self.read.cast(DType::F32) - self.computed.cast(DType::F32)
     }
+}
+
+/// Emits the state `[batch, token, channel]` that each of `heads` heads reads.
+///
+/// The emitted copies are one broadcast view of `hidden`. Returns them only when an action
+/// may have changed one; a point that nobody reads costs nothing.
+///
+/// # Errors
+///
+/// Returns the errors of the registered actions.
+pub(crate) fn emit_head_inputs<B: Backend>(
+    hidden: Tensor<B, 3>,
+    heads: usize,
+    point: Point<4>,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<Option<HeadInputs<B>>> {
+    let [batch, tokens, channels] = hidden.dims();
+    let shape = [batch, heads, tokens, channels];
+    if !hooks.needs_point(point.info()) {
+        hooks.skip_point(point, shape, hidden.dtype(), &hidden.device())?;
+        return Ok(None);
+    }
+    let changes = hooks.is_edited(point.info());
+    let copies = layout::insert_axis::<B, 3, 4, _>(hidden, 1).expand(shape);
+    let read = hooks.apply(point, copies.clone())?;
+    Ok(changes.then_some(HeadInputs {
+        read,
+        computed: copies,
+    }))
+}
+
+/// Projects the F32 changes `[batch, head, token, channel]` of what single heads read.
+///
+/// The heads lie side by side in the matrix of `projection`. Its bias cancels in a change
+/// and is left out.
+///
+/// # Errors
+///
+/// Returns the errors of [`HeadProducts::of_input`] and [`HeadProducts::multiply`].
+pub(crate) fn project_head_change<B: Backend>(
+    change: Tensor<B, 4>,
+    projection: ProjectionRef<'_, B>,
+) -> Result<Tensor<B, 4>> {
+    let heads = change.dims()[1];
+    HeadProducts::of_input(projection, heads, DType::F32)?.multiply(change)
+}
+
+/// Adds the F32 changes `[batch, head, token, width]` to a product for all heads.
+///
+/// `projected` is `[batch, token, head · width]` and keeps its dtype, to which the sum is
+/// rounded once.
+pub(crate) fn add_head_change<B: Backend>(
+    projected: Tensor<B, 3>,
+    change: Tensor<B, 4>,
+) -> Tensor<B, 3> {
+    let dtype = projected.dtype();
+    (projected.cast(DType::F32) + layout::join_heads(change)).cast(dtype)
+}
+
+/// Emits what every head adds to the output and applies what edits make of it.
+///
+/// `context` is `[batch, head, token, width]` as `projection` reads it, after an output
+/// gate, and `output` its product for all heads, `[batch, token, channel]`.
+///
+/// # Errors
+///
+/// Returns the errors of the registered actions and of attached adapters that do not fit.
+pub(crate) fn emit_head_outputs<B: Backend>(
+    projection: &Projection<B>,
+    context: Tensor<B, 4>,
+    output: Tensor<B, 3>,
+    point: Point<4>,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<Tensor<B, 3>> {
+    let (heads, dtype) = (context.dims()[1], context.dtype());
+    let products = || HeadProducts::of_output(projection, heads, dtype);
+    emit_head_products(products, context, output, point, hooks)
+}
+
+/// [`emit_head_outputs`] for a layer that knows the matrix of each head itself.
+///
+/// `products` returns them in the order of the heads in `context` and in its dtype. It runs
+/// only if an action needs the products.
+///
+/// # Errors
+///
+/// Returns the errors of `products`, of [`HeadProducts::multiply`], and of the registered
+/// actions.
+pub(super) fn emit_head_products<'a, B: Backend>(
+    products: impl FnOnce() -> Result<HeadProducts<'a, B>>,
+    context: Tensor<B, 4>,
+    output: Tensor<B, 3>,
+    point: Point<4>,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<Tensor<B, 3>> {
+    let ([batch, heads, tokens, _], dtype) = (context.dims(), context.dtype());
+    if !hooks.needs_point(point.info()) {
+        let shape = [batch, heads, tokens, output.dims()[2]];
+        hooks.skip_point(point, shape, dtype, &output.device())?;
+        return Ok(output);
+    }
+    let changes = hooks.is_edited(point.info());
+    let outputs = products()?.multiply(context)?;
+    let read = hooks.apply(point, outputs.clone())?;
+    if !changes {
+        return Ok(output);
+    }
+    let change = read.cast(DType::F32) - outputs.cast(DType::F32);
+    Ok((output.cast(DType::F32) + change.sum_dim(1).squeeze_dim(1)).cast(dtype))
 }
 
 /// Projects `[batch, token, channel]` states for all heads, with what edits change for single ones.
 ///
 /// Returns `[batch, token, heads · width]`. `point` is the head input that the
-/// projection reads. The emitted copies are one broadcast view of `hidden`.
-fn project_each_head<B: Backend>(
+/// projection reads.
+pub(super) fn project_each_head<B: Backend>(
     hidden: Tensor<B, 3>,
     projection: &Projection<B>,
     heads: usize,
     point: Point<4>,
     hooks: &mut Hooks<'_, B>,
 ) -> Result<Tensor<B, 3>> {
-    let [batch, tokens, channels] = hidden.dims();
-    let shape = [batch, heads, tokens, channels];
-    let (dtype, device) = (hidden.dtype(), hidden.device());
     let projected = operations::linear(hidden.clone(), projection)?;
-    if !hooks.needs_point(point.info()) {
-        hooks.skip_point(point, shape, dtype, &device)?;
+    let Some(inputs) = emit_head_inputs(hidden, heads, point, hooks)? else {
         return Ok(projected);
-    }
-    let changes = hooks.is_edited(point.info());
-    let copies = layout::insert_axis::<B, 3, 4, _>(hidden, 1).expand(shape);
-    let read = hooks.apply(point, copies.clone())?;
-    if !changes {
-        return Ok(projected);
-    }
-    let change = HeadProducts::of_input(projection, heads, DType::F32)?
-        .multiply(read.cast(DType::F32) - copies.cast(DType::F32))?;
-    let change = change.swap_dims(1, 2).reshape(projected.dims());
-    Ok((projected.cast(DType::F32) + change).cast(dtype))
+    };
+    let change = project_head_change(inputs.difference(), projection.into())?;
+    Ok(add_head_change(projected, change))
 }
 
 /// A projection taken apart by head, for products with another state in every head.
-struct HeadProducts<'a, B: Backend> {
+pub(crate) struct HeadProducts<'a, B: Backend> {
     /// Matrices of the heads, `[head, input, output]`, with all adapters but the following.
     matrices: Tensor<B, 3>,
     /// Adapters with a scale per batch row, each with its factors `[head, input, rank]` and
@@ -398,9 +485,12 @@ impl<'a, B: Backend> HeadProducts<'a, B> {
     /// # Errors
     ///
     /// Returns the errors of [`ProjectionRef::matrix_and_row_adapters`].
-    fn of_input(projection: &'a Projection<B>, heads: usize, dtype: DType) -> Result<Self> {
-        let projection = ProjectionRef::from(projection);
-        let (matrix, adapters) = projection.matrix_and_row_adapters(dtype)?;
+    pub(crate) fn of_input(
+        projection: impl Into<ProjectionRef<'a, B>>,
+        heads: usize,
+        dtype: DType,
+    ) -> Result<Self> {
+        let (matrix, adapters) = projection.into().matrix_and_row_adapters(dtype)?;
         let factors = |adapter: &LowRank<B>| {
             let up = split_columns(adapter.up.val().cast(dtype), heads);
             [split_rows(adapter.down.val().cast(dtype), 1), up]
@@ -416,9 +506,12 @@ impl<'a, B: Backend> HeadProducts<'a, B> {
     /// # Errors
     ///
     /// Returns the errors of [`ProjectionRef::matrix_and_row_adapters`].
-    fn of_output(projection: &'a Projection<B>, heads: usize, dtype: DType) -> Result<Self> {
-        let projection = ProjectionRef::from(projection);
-        let (matrix, adapters) = projection.matrix_and_row_adapters(dtype)?;
+    pub(super) fn of_output(
+        projection: impl Into<ProjectionRef<'a, B>>,
+        heads: usize,
+        dtype: DType,
+    ) -> Result<Self> {
+        let (matrix, adapters) = projection.into().matrix_and_row_adapters(dtype)?;
         let factors = |adapter: &LowRank<B>| {
             let down = split_rows(adapter.down.val().cast(dtype), heads);
             [down, split_rows(adapter.up.val().cast(dtype), 1)]
@@ -429,12 +522,27 @@ impl<'a, B: Backend> HeadProducts<'a, B> {
         })
     }
 
+    /// Puts the heads of an output projection in another order.
+    ///
+    /// `order` maps any `[head, width, column]` from the order of the matrix to the new one.
+    pub(super) fn reordered(self, order: impl Fn(Tensor<B, 3>) -> Tensor<B, 3>) -> Self {
+        let by_row = self.by_row.into_iter();
+        Self {
+            matrices: order(self.matrices),
+            by_row: by_row
+                .map(|(adapter, [down, up])| (adapter, [order(down), up]))
+                .collect(),
+        }
+    }
+
     /// Multiplies `[batch, head, token, input]` states by the matrix of their head.
+    ///
+    /// One matrix, for `heads = 1`, serves every head of `states`.
     ///
     /// # Errors
     ///
     /// Returns an error naming an adapter whose scales do not describe this batch.
-    fn multiply(&self, states: Tensor<B, 4>) -> Result<Tensor<B, 4>> {
+    pub(crate) fn multiply(&self, states: Tensor<B, 4>) -> Result<Tensor<B, 4>> {
         let rows = InputRows::of(&states.dims());
         let mut product = states.clone().matmul(self.matrices.clone().unsqueeze());
         for (adapter, [down, up]) in &self.by_row {

@@ -110,7 +110,11 @@ use super::{
     grouping,
     mask::{bottom_right_causal_mask, union_exclusions},
 };
-use crate::{Error, Result, layout};
+use crate::{
+    Error, Result,
+    intervention::{AttentionPoints, Hooks},
+    layout,
+};
 
 /// Tensors consumed by one attention evaluation over native KV heads.
 pub(crate) struct Operands<B: Backend> {
@@ -452,6 +456,30 @@ pub(crate) fn zero_excluded<B: Backend>(
         Some(exclusion) => pattern.mask_fill(exclusion.clone(), 0.0),
         None => pattern,
     }
+}
+
+/// Emits scores, turns them into probabilities, and emits those.
+///
+/// `scores` are scaled `[batch, head, query, key]` in the layer's dtype, before `bias`.
+/// Links that `exclusion` marks (`true == excluded`) become `-inf` in the input dtype,
+/// which the shared F32 softmax maps to exact zeros; rows without any visible key become
+/// zero rows. The links are zeroed again after every edit of the pattern.
+///
+/// # Errors
+///
+/// Returns the errors of the registered actions.
+pub(crate) fn emit_probabilities<B: Backend>(
+    scores: Tensor<B, 4>,
+    exclusion: Option<&Tensor<B, 4, Bool>>,
+    bias: Option<Tensor<B, 4>>,
+    points: AttentionPoints,
+    hooks: &mut Hooks<'_, B>,
+) -> Result<Tensor<B, 4>> {
+    let scores = hooks.apply(points.scores(), scores)?;
+    let pattern = eager_probabilities(scores, exclusion, bias, None);
+    hooks.apply_constrained(points.pattern(), pattern, |pattern| {
+        Ok(zero_excluded(pattern, exclusion))
+    })
 }
 
 /// Multiplies per-head probabilities by native-head values: `[b, qh, q, k] x [b, kvh, k, dv]`.

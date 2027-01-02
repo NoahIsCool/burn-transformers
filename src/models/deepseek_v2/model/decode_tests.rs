@@ -308,22 +308,6 @@ fn failures_are_byte_and_metadata_atomic() {
             )
             .is_err()
     );
-    assert!(
-        model
-            .decode(
-                DecodeInput {
-                    token_ids: Tensor::from_ints([[3]], &device),
-                    token_mask: None,
-                    position_ids: None,
-                },
-                &mut state,
-                &ForwardOptions {
-                    attentions: true,
-                    ..Default::default()
-                },
-            )
-            .is_err()
-    );
     assert_eq!(state.lengths(), &[2]);
     assert_eq!(state.last_execution_path(), before_path);
     assert_eq!(state.layer_storage(0).unwrap().into_data(), before);
@@ -580,23 +564,6 @@ fn sparse_public_contract_cached_preflight_errors_are_atomic() {
         )
         .unwrap_err();
     assert_sparse_contract_shape(masked_error, "deepseek_v2.token_mask");
-    let attention_error = model
-        .decode(
-            DecodeInput {
-                token_ids: Tensor::from_ints([[3]], &device),
-                token_mask: None,
-                position_ids: None,
-            },
-            &mut state,
-            &ForwardOptions {
-                attentions: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(
-        matches!(attention_error, Error::BackendCapability(reason) if reason.contains("attention"))
-    );
     assert_eq!(state.lengths(), &[2]);
     assert_eq!(state.last_execution_path(), path_before);
     assert_eq!(sparse_contract_snapshot(&state), before);
@@ -1665,6 +1632,49 @@ fn all_inactive_decode_without_diagnostics_returns_only_logits() {
             .iter::<f32>()
             .all(|value| value == 0.0)
     );
+}
+
+/// Runs a call whose rows are all finished in a model without experts, with router results.
+///
+/// The logits are read, because CUDA reports a kernel that failed with the next read.
+fn assert_finished_calls_without_experts_give_zeros<B: Backend>() {
+    let device = Default::default();
+    let mut config = tiny_config();
+    (config.first_k_dense_replace, config.n_routed_experts) = (config.num_hidden_layers, 0);
+    let model = initialized_model::<B>(config, &device);
+    let mut state = model
+        .new_decode_state(CacheConfig::new(2, 8).unwrap(), 2, &device)
+        .unwrap();
+    let finished = Tensor::<B, 2, Bool>::from_bool([[false], [false]].into(), &device);
+    let finished = DecodeInput {
+        token_ids: Tensor::from_ints([[0], [0]], &device),
+        token_mask: Some(TokenMask::new(finished)),
+        position_ids: None,
+    };
+    let options = ForwardOptions {
+        router_logits: true,
+        auxiliary_losses: true,
+        ..Default::default()
+    };
+    let output = model.decode(finished, &mut state, &options).unwrap();
+    assert!(output.routers.is_empty());
+    assert_eq!(output.logits.dims(), [2, 1, 32]);
+    let logits = output.logits.into_data();
+    assert!(logits.iter::<f32>().all(|value| value == 0.0));
+}
+
+/// Without experts a finished step has no router results, whatever the caller requests.
+#[test]
+fn finished_calls_without_experts_give_zeros() {
+    assert_finished_calls_without_experts_give_zeros::<TestBackend>();
+}
+
+/// The same step runs on CUDA, which cannot fill router scores without elements.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "requires a CUDA device"]
+fn cuda_finished_calls_without_experts_give_zeros() {
+    assert_finished_calls_without_experts_give_zeros::<burn::backend::Cuda>();
 }
 
 /// Tiny model whose LongRoPE switches to long factors past an original context of two.

@@ -44,8 +44,9 @@
 //! prompt followed by the generated tokens, an edit applies to every pass that
 //! holds a selected token, and a capture finally holds all of them, exactly as if
 //! one stateless pass had read the complete text. This holds for edits that treat
-//! each token on its own; see [`Hooks::edit`]. [`Point::tokens`] selects ranges,
-//! also open ones:
+//! each token on its own (see [`Hooks::edit`]) and for models that compute the same
+//! with a cache as without. [`NemotronHForCausalLm`] names two cases in which its
+//! reference does not. [`Point::tokens`] selects ranges, also open ones:
 //!
 //! ```
 //! use burn::{backend::Flex, tensor::Tensor};
@@ -65,6 +66,8 @@
 //! `prefill_with_hooks` and `decode_with_hooks` of
 //! [`HookedCausalLanguageModel`](crate::architecture::HookedCausalLanguageModel);
 //! your own decoding loop can join its passes with [`Hooks::run_passes`].
+//!
+//! [`NemotronHForCausalLm`]: crate::models::nemotron_h::NemotronHForCausalLm
 //!
 //! # Gradients at an activation
 //!
@@ -1247,13 +1250,14 @@ impl AttentionPoints {
     /// What each key head's projection reads, `[batch, key_value_head, token, channel]`.
     ///
     /// Like [`Self::query_input`], with the native key/value heads: an edit reaches
-    /// every query head that shares the key head.
+    /// every query head that shares the key head. Multi-head latent attention has one
+    /// entry per query head, because every head expands its own key.
     pub fn key_input(self) -> Point<4> {
         self.point("key_input", PER_HEAD, SourceAxes::All)
     }
     /// What each value head's projection reads, `[batch, key_value_head, token, channel]`.
     ///
-    /// Like [`Self::query_input`], with the native key/value heads.
+    /// Like [`Self::key_input`], with the same heads.
     pub fn value_input(self) -> Point<4> {
         self.point("value_input", PER_HEAD, SourceAxes::All)
     }

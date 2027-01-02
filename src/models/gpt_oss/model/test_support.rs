@@ -3,7 +3,8 @@
 //! The tiny configuration has three layers (sliding, full, sliding) of width
 //! 16 with a window of 3, far below the test capacities, so cached tests
 //! cover ring storage and wraparound; four experts with two selected per
-//! token; and YaRN RoPE. Models are materialized eagerly with weights that
+//! token; and YaRN RoPE. A [`Schedule`] changes which layers slide. Models are
+//! materialized eagerly with weights that
 //! are a pure function of the seed (see `Randomize`), so tests can run in
 //! parallel and clone models safely.
 
@@ -52,6 +53,41 @@ pub(crate) fn tiny_config() -> GptOssConfig {
         rope_parameters,
         rms_norm_eps: 1e-6,
         ..GptOssConfig::default()
+    }
+}
+
+/// Which layers of a tiny model see only the last [`WINDOW`] keys.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Schedule {
+    /// The outer two, as in [`tiny_config`] and the released checkpoints' alternation.
+    Alternating,
+    /// None, so that a decode state has no ring.
+    Full,
+    /// All of them, so that a long enough decode state has nothing but a ring.
+    Sliding,
+}
+
+impl Schedule {
+    /// Every schedule.
+    pub(super) const ALL: [Self; 3] = [Self::Alternating, Self::Full, Self::Sliding];
+
+    /// Returns the tiny configuration with this schedule.
+    pub(super) fn config(self) -> GptOssConfig {
+        let config = tiny_config();
+        let kind = match self {
+            Self::Alternating => return config,
+            Self::Full => "full_attention",
+            Self::Sliding => "sliding_attention",
+        };
+        GptOssConfig {
+            layer_types: vec![kind.into(); config.num_hidden_layers],
+            ..config
+        }
+    }
+
+    /// Builds the seeded tiny model with this schedule.
+    pub(super) fn model(self, seed: u64) -> GptOssForCausalLm<B> {
+        model_from(self.config(), seed)
     }
 }
 

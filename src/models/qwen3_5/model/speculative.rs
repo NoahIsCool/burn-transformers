@@ -44,6 +44,15 @@
 //! F32. Stochastic drafts are sampled on the host from the same F64 vector
 //! `q` that verification uses, so the proposal is drawn from exactly the
 //! distribution the acceptance rule assumes.
+//!
+//! # Hooks
+//!
+//! Neither the draft nor the verification runs hooks or added layers: a pass
+//! computes tokens that the commit may take back, so an action would see text that
+//! the output does not have. [`generate_causal_with_hooks`] generates one token per
+//! step and runs them.
+//!
+//! [`generate_causal_with_hooks`]: crate::generation::generate_causal_with_hooks
 
 use burn::tensor::{Int, Tensor, TensorData, backend::Backend};
 use serde::{Deserialize, Serialize};
