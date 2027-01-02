@@ -1,0 +1,11 @@
+== label lib--feed_forward.tests.cuda_exact_gelu_has_an_exact_gradient
+== binary main-lib
+== args --ignored --exact feed_forward::tests::cuda_exact_gelu_has_an_exact_gradient --nocapture --test-threads 1
+== start 2027-01-02T00:02:16-05:00 timeout 3600s load 1.93 1.68 0.88
+
+running 1 test
+test feed_forward::tests::cuda_exact_gelu_has_an_exact_gradient ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.64s
+
+== end 2027-01-02T00:02:17-05:00 rc=0 secs=1 gpu_peak_mib=0

@@ -1,0 +1,48 @@
+== label backend_parity--cuda_mamba2_kernels_match_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_mamba2_kernels_match_flex --nocapture --test-threads 1
+== start 2027-01-01T23:58:27-05:00 timeout 3600s load 2.10 1.27 0.54
+
+running 1 test
+test cuda::cuda_mamba2_kernels_match_flex ... CUDA F32 matrix products use Tf32 inputs; bound Bound { absolute: 0.01, relative: 0.01 }
+Mamba-2, 1 head(s), 1 token(s), unmasked, chunked: max |Δ| 1.83e-4 (scale 1.00)
+Mamba-2, 1 head(s), 1 token(s), unmasked, recurrent: max |Δ| 3.32e-4 (scale 1.00)
+Mamba-2, 1 head(s), 1 token(s), unmasked, recurrent vs chunked: max |Δ| 2.88e-4 (scale 1.00)
+Mamba-2, 1 head(s), 1 token(s), masked, chunked: max |Δ| 2.43e-4 (scale 1.00)
+Mamba-2, 1 head(s), 1 token(s), masked, recurrent: max |Δ| 3.32e-4 (scale 1.00)
+Mamba-2, 1 head(s), 1 token(s), masked, recurrent vs chunked: max |Δ| 2.88e-4 (scale 1.00)
+Mamba-2, 1 head(s), 3 token(s), unmasked, chunked: max |Δ| 2.85e-4 (scale 0.72)
+Mamba-2, 1 head(s), 3 token(s), unmasked, recurrent: max |Δ| 3.32e-4 (scale 0.72)
+Mamba-2, 1 head(s), 3 token(s), unmasked, recurrent vs chunked: max |Δ| 2.88e-4 (scale 0.72)
+Mamba-2, 1 head(s), 3 token(s), masked, chunked: max |Δ| 2.79e-4 (scale 0.71)
+Mamba-2, 1 head(s), 3 token(s), masked, recurrent: max |Δ| 3.32e-4 (scale 0.71)
+Mamba-2, 1 head(s), 3 token(s), masked, recurrent vs chunked: max |Δ| 2.88e-4 (scale 0.71)
+Mamba-2, 1 head(s), 5 token(s), unmasked, chunked: max |Δ| 5.04e-4 (scale 0.73)
+Mamba-2, 1 head(s), 5 token(s), unmasked, recurrent: max |Δ| 5.04e-4 (scale 0.73)
+Mamba-2, 1 head(s), 5 token(s), unmasked, recurrent vs chunked: max |Δ| 2.88e-4 (scale 0.73)
+Mamba-2, 1 head(s), 5 token(s), masked, chunked: max |Δ| 5.04e-4 (scale 0.73)
+Mamba-2, 1 head(s), 5 token(s), masked, recurrent: max |Δ| 5.04e-4 (scale 0.73)
+Mamba-2, 1 head(s), 5 token(s), masked, recurrent vs chunked: max |Δ| 2.88e-4 (scale 0.73)
+Mamba-2, 2 head(s), 1 token(s), unmasked, chunked: max |Δ| 4.91e-4 (scale 1.00)
+Mamba-2, 2 head(s), 1 token(s), unmasked, recurrent: max |Δ| 4.94e-4 (scale 1.00)
+Mamba-2, 2 head(s), 1 token(s), unmasked, recurrent vs chunked: max |Δ| 2.14e-4 (scale 1.00)
+Mamba-2, 2 head(s), 1 token(s), masked, chunked: max |Δ| 4.43e-4 (scale 1.00)
+Mamba-2, 2 head(s), 1 token(s), masked, recurrent: max |Δ| 4.94e-4 (scale 1.00)
+Mamba-2, 2 head(s), 1 token(s), masked, recurrent vs chunked: max |Δ| 2.43e-4 (scale 1.00)
+Mamba-2, 2 head(s), 3 token(s), unmasked, chunked: max |Δ| 7.12e-4 (scale 1.11)
+Mamba-2, 2 head(s), 3 token(s), unmasked, recurrent: max |Δ| 7.53e-4 (scale 1.11)
+Mamba-2, 2 head(s), 3 token(s), unmasked, recurrent vs chunked: max |Δ| 2.31e-4 (scale 1.11)
+Mamba-2, 2 head(s), 3 token(s), masked, chunked: max |Δ| 5.30e-4 (scale 1.07)
+Mamba-2, 2 head(s), 3 token(s), masked, recurrent: max |Δ| 4.94e-4 (scale 1.07)
+Mamba-2, 2 head(s), 3 token(s), masked, recurrent vs chunked: max |Δ| 2.31e-4 (scale 1.07)
+Mamba-2, 2 head(s), 5 token(s), unmasked, chunked: max |Δ| 5.47e-4 (scale 1.06)
+Mamba-2, 2 head(s), 5 token(s), unmasked, recurrent: max |Δ| 5.47e-4 (scale 1.06)
+Mamba-2, 2 head(s), 5 token(s), unmasked, recurrent vs chunked: max |Δ| 3.31e-4 (scale 1.06)
+Mamba-2, 2 head(s), 5 token(s), masked, chunked: max |Δ| 5.87e-4 (scale 1.06)
+Mamba-2, 2 head(s), 5 token(s), masked, recurrent: max |Δ| 5.47e-4 (scale 1.06)
+Mamba-2, 2 head(s), 5 token(s), masked, recurrent vs chunked: max |Δ| 3.08e-4 (scale 1.06)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 4.80s
+
+== end 2027-01-01T23:58:32-05:00 rc=0 secs=5 gpu_peak_mib=467

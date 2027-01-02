@@ -1,0 +1,11 @@
+== label lib--models.deepseek_v2.model.decode.tests.cuda_finished_calls_without_experts_give_zeros
+== binary main-lib
+== args --ignored --exact models::deepseek_v2::model::decode::tests::cuda_finished_calls_without_experts_give_zeros --nocapture --test-threads 1
+== start 2027-01-02T00:02:22-05:00 timeout 3600s load 1.85 1.67 0.88
+
+running 1 test
+test models::deepseek_v2::model::decode::tests::cuda_finished_calls_without_experts_give_zeros ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 0.34s
+
+== end 2027-01-02T00:02:23-05:00 rc=0 secs=1 gpu_peak_mib=1

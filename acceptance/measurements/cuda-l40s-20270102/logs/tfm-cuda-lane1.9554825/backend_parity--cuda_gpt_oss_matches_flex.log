@@ -1,0 +1,14 @@
+== label backend_parity--cuda_gpt_oss_matches_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_gpt_oss_matches_flex --nocapture --test-threads 1
+== start 2027-01-01T23:55:31-05:00 timeout 3600s load 1.55 0.50 0.18
+
+running 1 test
+test cuda::cuda_gpt_oss_matches_flex ... CUDA F32 matrix products use Tf32 inputs; bound Bound { absolute: 0.01, relative: 0.01 }
+gpt-oss: stateless 5.18e-4, unpadded 5.18e-4, cached 5.18e-4, cached vs stateless 0.00e0 (largest relative 4.18e-4, logit scale 1.24)
+gpt-oss (eager attention): stateless 5.18e-4, unpadded 5.18e-4, cached 5.18e-4, cached vs stateless 0.00e0 (largest relative 4.18e-4, logit scale 1.24)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 10.96s
+
+== end 2027-01-01T23:55:43-05:00 rc=0 secs=12 gpu_peak_mib=469

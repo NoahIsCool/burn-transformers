@@ -1,0 +1,14 @@
+== label tiny_goldens_gemma--cuda_batched_cached_decode_matches_reference_logits
+== binary main-tiny_goldens_gemma
+== args --ignored --exact cuda::cuda_batched_cached_decode_matches_reference_logits --nocapture --test-threads 1
+== start 2027-01-01T23:59:40-05:00 timeout 3600s load 2.09 1.47 0.67
+
+running 1 test
+test cuda::cuda_batched_cached_decode_matches_reference_logits ... F32 matrix products use Tf32 inputs; golden bound Bound { absolute: 0.01, relative: 0.01 }
+gemma2: largest cached logit gap 2.90e-3 (capacity 16)
+gemma3-text: largest cached logit gap 2.21e-3 (capacity 16)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 5.21s
+
+== end 2027-01-01T23:59:46-05:00 rc=0 secs=6 gpu_peak_mib=469

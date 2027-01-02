@@ -1,0 +1,18 @@
+== label tiny_goldens_deepseek--cuda_batched_cached_decode_matches_reference_logits
+== binary main-tiny_goldens_deepseek
+== args --ignored --exact cuda::cuda_batched_cached_decode_matches_reference_logits --nocapture --test-threads 1
+== start 2027-01-02T00:34:07-05:00 timeout 3600s load 1.12 1.09 0.65
+
+running 1 test
+test cuda::cuda_batched_cached_decode_matches_reference_logits ... F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+deepseek-v2: largest cached logit gap 7.71e-7 (capacity 16)
+deepseek-v3: largest cached logit gap 8.94e-7 (capacity 16)
+deepseek-v3-dense: largest cached logit gap 5.96e-7 (capacity 16)
+deepseek-v3-narrow-ramp: largest cached logit gap 6.56e-7 (capacity 16)
+deepseek-v3-pruned: largest cached logit gap 5.96e-7 (capacity 16)
+moonlight: largest cached logit gap 7.15e-7 (capacity 16)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 7 filtered out; finished in 17.64s
+
+== end 2027-01-02T00:34:25-05:00 rc=0 secs=18 gpu_peak_mib=346

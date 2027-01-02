@@ -1,0 +1,11 @@
+== label backend_parity--cuda_factors_on_another_device_are_refused
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_factors_on_another_device_are_refused --nocapture --test-threads 1
+== start 2027-01-01T23:55:14-05:00 timeout 3600s load 1.43 0.42 0.15
+
+running 1 test
+test cuda::cuda_factors_on_another_device_are_refused ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 0.15s
+
+== end 2027-01-01T23:55:15-05:00 rc=0 secs=1 gpu_peak_mib=1

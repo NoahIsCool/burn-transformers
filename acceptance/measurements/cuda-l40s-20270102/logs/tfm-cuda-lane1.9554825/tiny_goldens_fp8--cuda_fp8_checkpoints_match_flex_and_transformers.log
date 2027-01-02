@@ -1,0 +1,28 @@
+== label tiny_goldens_fp8--cuda_fp8_checkpoints_match_flex_and_transformers
+== binary main-tiny_goldens_fp8
+== args --ignored --exact cuda::cuda_fp8_checkpoints_match_flex_and_transformers --nocapture --test-threads 1
+== start 2027-01-02T00:01:24-05:00 timeout 3600s load 2.07 1.64 0.82
+
+running 1 test
+test cuda::cuda_fp8_checkpoints_match_flex_and_transformers ... F32 matrix products use Tf32 inputs; golden bound Bound { absolute: 0.01, relative: 0.01 }
+deepseek-v3-fp8: largest stateless logit gap 1.59e-3, hidden-state gap 3.61e-3 (scale 3.08)
+deepseek-v3-fp8: largest cached logit gap 1.59e-3 (capacity 16)
+deepseek-v3-fp8: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 4.4109046e-2), 0 ties skipped
+deepseek-v3-fp8 in float16: largest logit gap 2.45e-3
+deepseek-v3-fp8 in bfloat16: largest logit gap 1.90e-2
+qwen3-fp8: largest stateless logit gap 1.09e-3, hidden-state gap 2.45e-3 (scale 3.22)
+qwen3-fp8: largest cached logit gap 1.09e-3 (capacity 16)
+qwen3-fp8: greedy step 3: margin 3.848511e-2 is a tie at tolerance 2.0474557e-2; skipped
+qwen3-fp8: 5 of 6 greedy tokens decisive and matching (smallest decisive margin 6.579977e-2), 1 ties skipped
+qwen3-fp8 in float16: largest logit gap 1.83e-3
+qwen3-fp8 in bfloat16: largest logit gap 1.25e-2
+qwen3-moe-fp8: largest stateless logit gap 2.12e-3, hidden-state gap 4.94e-3 (scale 3.63)
+qwen3-moe-fp8: largest cached logit gap 1.65e-3 (capacity 16)
+qwen3-moe-fp8: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 1.083253e-1), 0 ties skipped
+qwen3-moe-fp8 in float16: largest logit gap 2.27e-3
+qwen3-moe-fp8 in bfloat16: largest logit gap 1.08e-1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 27.42s
+
+== end 2027-01-02T00:01:51-05:00 rc=0 secs=27 gpu_peak_mib=471

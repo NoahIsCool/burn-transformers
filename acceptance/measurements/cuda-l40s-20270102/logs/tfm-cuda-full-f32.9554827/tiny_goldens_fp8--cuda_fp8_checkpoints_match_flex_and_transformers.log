@@ -1,0 +1,25 @@
+== label tiny_goldens_fp8--cuda_fp8_checkpoints_match_flex_and_transformers
+== binary main-tiny_goldens_fp8
+== args --ignored --exact cuda::cuda_fp8_checkpoints_match_flex_and_transformers --nocapture --test-threads 1
+== start 2027-01-02T00:35:03-05:00 timeout 3600s load 1.20 1.12 0.69
+
+running 1 test
+test cuda::cuda_fp8_checkpoints_match_flex_and_transformers ... SKIP BF16 matrix products: this GPU has no BF16 tensor cores, and Burn 0.21 asks for them (docs/upstream/18)
+F32 matrix products use F32 inputs; golden bound Bound { absolute: 1e-5, relative: 1e-5 }
+deepseek-v3-fp8: largest stateless logit gap 6.78e-7, hidden-state gap 1.43e-6 (scale 3.08)
+deepseek-v3-fp8: largest cached logit gap 6.46e-7 (capacity 16)
+deepseek-v3-fp8: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 4.2696953e-2), 0 ties skipped
+deepseek-v3-fp8 in float16: largest logit gap 2.21e-3
+qwen3-fp8: largest stateless logit gap 7.15e-7, hidden-state gap 1.19e-6 (scale 3.22)
+qwen3-fp8: largest cached logit gap 4.47e-7 (capacity 16)
+qwen3-fp8: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 3.7343025e-2), 0 ties skipped
+qwen3-fp8 in float16: largest logit gap 1.68e-3
+qwen3-moe-fp8: largest stateless logit gap 5.96e-7, hidden-state gap 1.13e-6 (scale 3.63)
+qwen3-moe-fp8: largest cached logit gap 5.66e-7 (capacity 16)
+qwen3-moe-fp8: 6 of 6 greedy tokens decisive and matching (smallest decisive margin 1.07804e-1), 0 ties skipped
+qwen3-moe-fp8 in float16: largest logit gap 2.94e-3
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 33.66s
+
+== end 2027-01-02T00:35:37-05:00 rc=0 secs=34 gpu_peak_mib=348

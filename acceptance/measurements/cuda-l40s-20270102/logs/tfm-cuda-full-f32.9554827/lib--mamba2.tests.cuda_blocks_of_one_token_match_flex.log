@@ -1,0 +1,17 @@
+== label lib--mamba2.tests.cuda_blocks_of_one_token_match_flex
+== binary main-lib
+== args --ignored --exact mamba2::tests::cuda_blocks_of_one_token_match_flex --nocapture --test-threads 1
+== start 2027-01-02T00:36:10-05:00 timeout 3600s load 1.15 1.11 0.72
+
+running 1 test
+test mamba2::tests::cuda_blocks_of_one_token_match_flex ... 1 tokens: the output deviates by at most 2.98e-8
+1 tokens: the state deviates by at most 2.98e-8
+3 tokens: the output deviates by at most 5.96e-8
+3 tokens: the state deviates by at most 5.96e-8
+33 tokens: the output deviates by at most 2.38e-7
+33 tokens: the state deviates by at most 5.96e-8
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 5946 filtered out; finished in 3.69s
+
+== end 2027-01-02T00:36:14-05:00 rc=0 secs=4 gpu_peak_mib=344

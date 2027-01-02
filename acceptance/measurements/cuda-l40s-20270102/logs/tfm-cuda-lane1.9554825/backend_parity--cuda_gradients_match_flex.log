@@ -1,0 +1,119 @@
+== label backend_parity--cuda_gradients_match_flex
+== binary main-backend_parity
+== args --ignored --exact cuda::cuda_gradients_match_flex --nocapture --test-threads 1
+== start 2027-01-01T23:55:43-05:00 timeout 3600s load 1.71 0.59 0.21
+
+running 1 test
+test cuda::cuda_gradients_match_flex ... CUDA F32 matrix products use Tf32 inputs; bound Bound { absolute: 0.01, relative: 0.01 }
+Llama 3, gradients, ragged: 134 readings, largest deviation 1.28e-3 at decoder.layers.3.attention_norm.scale (scale 0.83)
+Llama 3, gradients, one column: 134 readings, largest deviation 1.29e-3 at Llama.model.layers.2.self_attn.o_proj.weight (scale 1.12)
+Llama 3, gradients, cached run 1: 134 readings, largest deviation 1.22e-3 at decoder.layers.2.attention_norm.scale (scale 0.92)
+Llama 3, gradients, cached run 2: 134 readings, largest deviation 2.13e-3 at Llama.model.layers.1.self_attn.o_proj.weight (scale 1.73)
+Llama 3, gradients, cached run 3: 134 readings, largest deviation 1.39e-3 at decoder.layers.1.attention_norm.scale (scale 0.81)
+Llama with bias and tied embeddings, gradients, ragged: 161 readings, largest deviation 1.54e-2 at Llama.model.layers.3.attention_norm.weight (scale 11.08)
+Llama with bias and tied embeddings, gradients, one column: 161 readings, largest deviation 1.38e-2 at decoder.layers.1.attention_norm.scale (scale 2.99)
+Llama with bias and tied embeddings, gradients, cached run 1: 161 readings, largest deviation 3.77e-2 at decoder.layers.0.attention_norm.scale (scale 18.03)
+Llama with bias and tied embeddings, gradients, cached run 2: 161 readings, largest deviation 2.98e-2 at decoder.layers.0.attention_norm.scale (scale 15.80)
+Llama with bias and tied embeddings, gradients, cached run 3: 161 readings, largest deviation 6.53e-3 at decoder.layers.3.attention.key (scale 4.39)
+Qwen2, gradients, ragged: 146 readings, largest deviation 1.28e-3 at decoder.layers.2.attention_norm.scale (scale 0.68)
+Qwen2, gradients, one column: 146 readings, largest deviation 1.95e-3 at Llama.model.layers.1.self_attn.v_proj.weight (scale 1.72)
+Qwen2, gradients, cached run 1: 146 readings, largest deviation 1.15e-3 at Llama.model.layers.0.self_attn.k_proj.weight (scale 0.56)
+Qwen2, gradients, cached run 2: 146 readings, largest deviation 2.20e-3 at Llama.model.layers.3.self_attn.o_proj.weight (scale 1.86)
+Qwen2, gradients, cached run 3: 146 readings, largest deviation 2.84e-3 at Llama.model.layers.2.self_attn.v_proj.weight (scale 2.08)
+Qwen3, gradients, ragged: 142 readings, largest deviation 3.12e-3 at Llama.model.layers.1.self_attn.q_proj.weight (scale 1.71)
+Qwen3, gradients, one column: 142 readings, largest deviation 1.29e-3 at Llama.model.layers.2.self_attn.o_proj.weight (scale 1.12)
+Qwen3, gradients, cached run 1: 142 readings, largest deviation 2.87e-3 at Llama.model.layers.1.self_attn.v_proj.weight (scale 1.99)
+Qwen3, gradients, cached run 2: 142 readings, largest deviation 3.16e-3 at Llama.model.layers.0.self_attn.k_proj.weight (scale 2.19)
+Qwen3, gradients, cached run 3: 142 readings, largest deviation 2.35e-3 at decoder.layers.0.attention_norm.scale (scale 1.12)
+Mistral sliding window, gradients, ragged: 134 readings, largest deviation 1.09e-3 at Llama.model.layers.0.attention_norm.weight (scale 0.78)
+Mistral sliding window, gradients, one column: 134 readings, largest deviation 1.29e-3 at Llama.model.layers.2.self_attn.o_proj.weight (scale 1.12)
+Mistral sliding window, gradients, cached run 1: 134 readings, largest deviation 2.52e-3 at Llama.model.layers.2.self_attn.v_proj.weight (scale 2.05)
+Mistral sliding window, gradients, cached run 2: 134 readings, largest deviation 1.43e-3 at Llama.model.layers.0.self_attn.k_proj.weight (scale 0.66)
+Mistral sliding window, gradients, cached run 3: 134 readings, largest deviation 1.56e-3 at decoder.layers.1.attention_norm.scale (scale 1.39)
+SmolLM3 NoPE layers, gradients, ragged: 133 readings, largest deviation 4.89e-2 at decoder.layers.0.attention_norm.scale (scale 20.57)
+SmolLM3 NoPE layers, gradients, one column: 133 readings, largest deviation 1.90e-3 at decoder.layers.2.mlp_norm.scale (scale 0.28)
+SmolLM3 NoPE layers, gradients, cached run 1: 133 readings, largest deviation 1.34e-2 at decoder.layers.0.mlp_norm.scale (scale 7.81)
+SmolLM3 NoPE layers, gradients, cached run 2: 133 readings, largest deviation 1.59e-2 at Llama.model.layers.2.self_attn.k_proj.weight (scale 12.95)
+SmolLM3 NoPE layers, gradients, cached run 3: 133 readings, largest deviation 2.52e-3 at decoder.layers.2.attention.key_input (scale 1.56)
+OLMo 2, gradients, ragged: 142 readings, largest deviation 4.22e-2 at decoder.layers.1.attention.post_norm_scale (scale 6.57)
+OLMo 2, gradients, one column: 142 readings, largest deviation 7.54e-3 at decoder.layers.2.mlp.post_norm_scale (scale 0.80)
+OLMo 2, gradients, cached run 1: 142 readings, largest deviation 6.23e-3 at Llama.model.layers.2.self_attn.k_proj.weight (scale 1.26)
+OLMo 2, gradients, cached run 2: 142 readings, largest deviation 9.33e-3 at Llama.model.layers.1.self_attn.key_norm.weight (scale 1.68)
+OLMo 2, gradients, cached run 3: 142 readings, largest deviation 1.51e-2 at Llama.model.layers.0.attention_norm.weight (scale 3.64)
+Gemma 2, gradients, ragged: 149 readings, largest deviation 3.37e-3 at decoder.layers.1.mlp_norm.scale (scale 0.95)
+Gemma 2, gradients, one column: 149 readings, largest deviation 7.35e-2 at decoder.layers.3.mlp.post_norm_scale (scale 42.79)
+Gemma 2, gradients, cached run 1: 149 readings, largest deviation 2.20e-3 at decoder.layers.3.mlp_norm.scale (scale 0.75)
+Gemma 2, gradients, cached run 2: 149 readings, largest deviation 4.25e-3 at decoder.layers.1.mlp_norm.scale (scale 0.88)
+Gemma 2, gradients, cached run 3: 149 readings, largest deviation 3.06e-3 at decoder.layers.1.mlp_norm.scale (scale 0.94)
+Gemma 3 text, gradients, ragged: 157 readings, largest deviation 2.47e-3 at decoder.layers.2.mlp_norm.scale (scale 0.99)
+Gemma 3 text, gradients, one column: 157 readings, largest deviation 2.15e-3 at decoder.layers.1.mlp_norm.scale (scale 0.96)
+Gemma 3 text, gradients, cached run 1: 157 readings, largest deviation 3.33e-3 at decoder.layers.0.attention_norm.scale (scale 1.46)
+Gemma 3 text, gradients, cached run 2: 157 readings, largest deviation 2.52e-3 at decoder.layers.3.mlp_norm.scale (scale 0.96)
+Gemma 3 text, gradients, cached run 3: 157 readings, largest deviation 2.70e-3 at decoder.layers.3.mlp_norm.scale (scale 0.60)
+gpt-oss, gradients, ragged: 246 readings, largest deviation 1.17e-3 at decoder.layers.2.mlp_norm.scale (scale 0.97)
+gpt-oss, gradients, one column: 246 readings, largest deviation 9.60e-4 at GptOss.model.layers.3.self_attn.v_proj.weight (scale 1.07)
+gpt-oss, gradients, cached run 1: 246 readings, largest deviation 1.63e-3 at decoder.layers.3.attention_norm.scale (scale 0.99)
+gpt-oss, gradients, cached run 2: 246 readings, largest deviation 2.38e-3 at GptOss.model.layers.1.mlp.experts.1.down_proj.weight (scale 1.46)
+gpt-oss, gradients, cached run 3: 246 readings, largest deviation 1.91e-3 at GptOss.model.layers.0.mlp.experts.0.down_proj.weight (scale 1.34)
+Qwen3.5, gradients, ragged: 143 readings, largest deviation 7.91e-3 at Qwen3_5.model.layers.0.input_layernorm.weight (scale 0.97)
+Qwen3.5, gradients, one column: Qwen3_5.model.layers.0.linear_attn.in_proj_qkv.weight deviates by 3.74e-2, beyond 1.38e-2, and roundings of the weights alone move it by up to 8.43e-2
+Qwen3.5, gradients, one column: Qwen3_5.model.layers.1.linear_attn.in_proj_qkv.weight deviates by 1.43e-2, beyond 1.28e-2, and roundings of the weights alone move it by up to 1.37e-2
+Qwen3.5, gradients, one column: 143 readings, largest deviation 3.74e-2 at Qwen3_5.model.layers.0.linear_attn.in_proj_qkv.weight (scale 0.38)
+Qwen3.5, gradients, cached run 1: 143 readings, largest deviation 3.85e-2 at Qwen3_5.model.layers.0.linear_attn.in_proj_qkv.weight (scale 3.77)
+Qwen3.5, gradients, cached run 2: decoder.layers.1.attention.recurrence.head_output deviates by 6.94e-1, beyond 3.90e-1, and roundings of the weights alone move it by up to 2.56e0
+Qwen3.5, gradients, cached run 2: decoder.layers.0.attention_norm.scale deviates by 2.85e-2, beyond 2.84e-2, and roundings of the weights alone move it by up to 1.53e-1
+Qwen3.5, gradients, cached run 2: Qwen3_5.model.layers.0.linear_attn.in_proj_qkv.weight deviates by 5.10e-2, beyond 4.40e-2, and roundings of the weights alone move it by up to 2.55e-1
+Qwen3.5, gradients, cached run 2: Qwen3_5.model.layers.0.input_layernorm.weight deviates by 1.79e-2, beyond 1.72e-2, and roundings of the weights alone move it by up to 9.21e-2
+Qwen3.5, gradients, cached run 2: 143 readings, largest deviation 6.94e-1 at decoder.layers.1.attention.recurrence.head_output (scale 37.98)
+Qwen3.5, gradients, cached run 3: decoder.layers.1.attention.recurrence.head_output deviates by 4.97e-1, beyond 3.65e-1, and roundings of the weights alone move it by up to 2.93e0
+Qwen3.5, gradients, cached run 3: decoder.layers.1.attention.recurrence.value deviates by 1.29e-1, beyond 9.44e-2, and roundings of the weights alone move it by up to 2.09e-1
+Qwen3.5, gradients, cached run 3: decoder.layers.1.attention.input deviates by 3.66e-2, beyond 2.30e-2, and roundings of the weights alone move it by up to 1.83e-1
+Qwen3.5, gradients, cached run 3: decoder.layers.1.residual.pre deviates by 4.47e-2, beyond 4.18e-2, and roundings of the weights alone move it by up to 2.22e-1
+Qwen3.5, gradients, cached run 3: decoder.layers.0.residual.post deviates by 4.47e-2, beyond 4.18e-2, and roundings of the weights alone move it by up to 2.22e-1
+Qwen3.5, gradients, cached run 3: decoder.layers.0.mlp.output deviates by 4.47e-2, beyond 4.18e-2, and roundings of the weights alone move it by up to 2.22e-1
+Qwen3.5, gradients, cached run 3: decoder.layers.0.residual.mid deviates by 4.41e-2, beyond 4.39e-2, and roundings of the weights alone move it by up to 2.01e-1
+Qwen3.5, gradients, cached run 3: decoder.layers.0.attention.output deviates by 4.41e-2, beyond 4.39e-2, and roundings of the weights alone move it by up to 2.01e-1
+Qwen3.5, gradients, cached run 3: decoder.layers.0.residual.pre deviates by 4.78e-2, beyond 4.17e-2, and roundings of the weights alone move it by up to 1.94e-1
+Qwen3.5, gradients, cached run 3: decoder.embedding deviates by 4.78e-2, beyond 4.17e-2, and roundings of the weights alone move it by up to 1.94e-1
+Qwen3.5, gradients, cached run 3: Qwen3_5.model.embed_tokens.weight deviates by 4.78e-2, beyond 4.17e-2, and roundings of the weights alone move it by up to 1.94e-1
+Qwen3.5, gradients, cached run 3: Qwen3_5.model.layers.1.linear_attn.in_proj_qkv.weight deviates by 2.14e-1, beyond 1.28e-1, and roundings of the weights alone move it by up to 1.78e0
+Qwen3.5, gradients, cached run 3: Qwen3_5.model.layers.1.linear_attn.conv1d.weight deviates by 3.59e-2, beyond 2.96e-2, and roundings of the weights alone move it by up to 3.00e-1
+Qwen3.5, gradients, cached run 3: 143 readings, largest deviation 3.66e-2 at decoder.layers.1.attention.input (scale 1.30)
+Qwen3-MoE, gradients, ragged: 94 readings, largest deviation 2.95e-3 at Qwen3Moe.model.layers.0.self_attn.q_proj.weight (scale 0.87)
+Qwen3-MoE, gradients, one column: 94 readings, largest deviation 6.73e-4 at decoder.layers.0.attention_norm.scale (scale 0.86)
+Qwen3-MoE, gradients, cached run 1: 94 readings, largest deviation 3.92e-3 at decoder.layers.0.attention.pattern (scale 1.58)
+Qwen3-MoE, gradients, cached run 2: 94 readings, largest deviation 3.92e-3 at decoder.layers.0.attention.pattern (scale 1.56)
+Qwen3-MoE, gradients, cached run 3: 94 readings, largest deviation 1.48e-3 at Qwen3Moe.model.layers.0.self_attn.q_proj.weight (scale 1.20)
+DeepSeek-V2, gradients, ragged: 89 readings, largest deviation 1.04e-3 at DeepseekV2.model.layers.0.dense_mlp.gate_proj.weight (scale 0.61)
+DeepSeek-V2, gradients, one column: 89 readings, largest deviation 5.28e-4 at DeepseekV2.model.layers.0.self_attn.kv_b_proj.weight (scale 0.71)
+DeepSeek-V2, gradients, cached run 1: 89 readings, largest deviation 9.38e-4 at DeepseekV2.model.layers.1.self_attn.o_proj.weight (scale 0.64)
+DeepSeek-V2, gradients, cached run 2: 89 readings, largest deviation 1.18e-3 at DeepseekV2.model.layers.0.self_attn.kv_b_proj.weight (scale 1.10)
+DeepSeek-V2, gradients, cached run 3: 89 readings, largest deviation 1.72e-3 at DeepseekV2.model.layers.1.self_attn.kv_b_proj.weight (scale 1.22)
+Muse Glimmer, gradients, ragged: decoder.layers.0.attention.output deviates by 9.34e-2, beyond 8.43e-2, and roundings of the weights alone move it by up to 3.03e-1
+Muse Glimmer, gradients, ragged: decoder.layers.0.attention.input deviates by 6.26e-2, beyond 4.94e-2, and roundings of the weights alone move it by up to 1.18e-1
+Muse Glimmer, gradients, ragged: decoder.layers.0.residual.pre deviates by 6.39e-2, beyond 5.43e-2, and roundings of the weights alone move it by up to 1.25e-1
+Muse Glimmer, gradients, ragged: decoder.embedding deviates by 6.39e-2, beyond 5.43e-2, and roundings of the weights alone move it by up to 1.25e-1
+Muse Glimmer, gradients, ragged: MuseGlimmer.model.embed_tokens.weight deviates by 6.19e-2, beyond 5.60e-2, and roundings of the weights alone move it by up to 1.33e-1
+Muse Glimmer, gradients, ragged: MuseGlimmer.model.layers.0.self_attn.q_proj.weight deviates by 1.64e-1, beyond 1.28e-1, and roundings of the weights alone move it by up to 3.34e-1
+Muse Glimmer, gradients, ragged: MuseGlimmer.model.layers.0.self_attn.k_proj.weight deviates by 1.41e-1, beyond 1.13e-1, and roundings of the weights alone move it by up to 2.67e-1
+Muse Glimmer, gradients, ragged: MuseGlimmer.model.layers.0.input_layernorm.weight deviates by 1.12e-1, beyond 9.87e-2, and roundings of the weights alone move it by up to 2.30e-1
+Muse Glimmer, gradients, ragged: 117 readings, largest deviation 6.26e-2 at decoder.layers.0.attention.input (scale 3.94)
+Muse Glimmer, gradients, one column: 117 readings, largest deviation 4.40e-3 at decoder.layers.3.mlp.activation (scale 0.70)
+Nemotron-H, gradients, ragged: 82 readings, largest deviation 1.41e-3 at decoder.layers.0.attention_norm.scale (scale 0.95)
+Nemotron-H, gradients, one column: 82 readings, largest deviation 3.82e-3 at NemotronH.model.layers.0.mamba.conv1d.bias (scale 2.42)
+Nemotron-H, gradients, cached run 1: 82 readings, largest deviation 2.43e-3 at NemotronH.model.layers.2.mlp.up_proj.weight (scale 2.21)
+Nemotron-H, gradients, cached run 2: 82 readings, largest deviation 4.48e-3 at NemotronH.model.embed_tokens.weight (scale 2.47)
+Nemotron-H, gradients, cached run 3: 82 readings, largest deviation 2.50e-3 at decoder.layers.0.attention_norm.scale (scale 0.64)
+GPT-2, gradients, ragged: 66 readings, largest deviation 1.55e-3 at model.layers.1.attention.o_proj.weight (scale 1.52)
+GPT-2, gradients, one column: 66 readings, largest deviation 9.09e-4 at model.layers.1.attention.o_proj.weight (scale 1.47)
+GPT-NeoX, gradients, ragged: 66 readings, largest deviation 1.42e-3 at layers.1.attention.v_proj.bias (scale 0.67)
+GPT-NeoX, gradients, one column: 66 readings, largest deviation 1.51e-3 at layers.0.attention.o_proj.weight (scale 2.23)
+modular causal, gradients, ragged: 195 readings, largest deviation 2.37e-2 at layers.3.mixer.DeltaNet.in_proj_qkv.weight (scale 3.69)
+modular causal, gradients, one column: 195 readings, largest deviation 4.78e-3 at decoder.layers.3.attention.recurrence.key (scale 1.08)
+single-head modular causal, gradients, ragged: 153 readings, largest deviation 2.59e-2 at layers.2.mixer.DeltaNet.conv1d.weight (scale 3.35)
+single-head modular causal, gradients, one column: 153 readings, largest deviation 1.50e-3 at layers.3.mixer.Mamba2.conv1d.bias (scale 1.03)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 58 filtered out; finished in 91.48s
+
+== end 2027-01-01T23:57:15-05:00 rc=0 secs=92 gpu_peak_mib=507

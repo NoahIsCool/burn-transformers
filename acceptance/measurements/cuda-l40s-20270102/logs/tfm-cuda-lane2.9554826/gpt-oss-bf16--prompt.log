@@ -1,0 +1,20 @@
+== label gpt-oss-bf16--prompt
+== binary main-gpt_oss_artifacts
+== args --ignored --exact cuda::cuda_prompt_logits_match_the_reference --nocapture --test-threads 1
+== env TRANSFORMERS_GPT_OSS_DTYPE=bf16
+== env TRANSFORMERS_GPT_OSS_DIR=/project/transformers-validation/models/gpt-oss-20b
+== env TRANSFORMERS_GPT_OSS_REFERENCE_DIR=/project/transformers-validation/references/acceptance/gpt-oss-20b-6cee5e81-f32-reference.bundle
+== start 2027-01-02T00:11:41-05:00 timeout 7200s load 2.07 1.96 1.40
+
+running 1 test
+test cuda::cuda_prompt_logits_match_the_reference ... F32 matrix products use Tf32 inputs
+loaded all blocks as BF16 in 71.632733512s
+prompt 0: 5 tokens, max |Δ| = 2.5587358e0, mean |Δ| = 1.2827900846723284e-1
+prompt 1: 13 tokens, max |Δ| = 1.2169514e0, mean |Δ| = 4.830203664418393e-2
+prompt 2: 8 tokens, max |Δ| = 2.8402996e-1, mean |Δ| = 2.873208685451006e-2
+prompt 3: 183 tokens, max |Δ| = 1.7332368e0, mean |Δ| = 5.4941463273075454e-2
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 85.39s
+
+== end 2027-01-02T00:13:07-05:00 rc=0 secs=86 gpu_peak_mib=43927
