@@ -3,9 +3,10 @@
 //! The first two tests are the release gates of `tests/qwen35_release_api.rs`
 //! on Burn's CUDA backend: the same bodies, the same authenticated official F16
 //! reference, and the same rule (32 equal greedy tokens; full-vocabulary cosine
-//! of at least 0.999 with an equal greedy decision). F16 products take the
-//! stored F16 operands, so the TF32 rounding of newer GPUs' F32 products does
-//! not enter them.
+//! of at least 0.999 with an equal greedy decision). The projections multiply
+//! F16 tensors, so the TF32 rounding of newer GPUs' F32 products does not enter
+//! them. It enters the products that the model forms in F32: those of the delta
+//! rule, and since January 2, 2027 the one of attention with its probabilities.
 //!
 //! The third test converts the checkpoint to a packed Q8 and a packed Q4
 //! Burnpack in a temporary folder and holds each to three things: the model on
