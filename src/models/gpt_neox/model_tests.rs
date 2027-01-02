@@ -3,7 +3,10 @@
 use burn::{backend::Flex, module::Param, tensor::Bool};
 
 use super::*;
-use crate::LogitsSelection;
+use crate::{
+    LogitsSelection,
+    projection::test_support::{Cast, fix_last_channels},
+};
 
 /// Small CPU backend used to test metadata validation without large allocations.
 type B = Flex<f32, i32>;
@@ -189,32 +192,75 @@ fn parallel_and_sequential_residuals_compose_as_documented() {
     );
 }
 
-/// Backend-default attention matches the eager graph and drops only score and pattern points.
+/// Models start with the backend's attention, which matches the eager graph and has its points.
 #[test]
-fn backend_default_attention_matches_eager_and_drops_score_points() {
-    let eager = two_layer(true);
+fn both_attention_graphs_agree_and_offer_the_same_points() {
+    let fused = two_layer(true);
+    // Burn draws random weights at their first use; a clone made before draws its own.
+    fused.num_params();
     let options = ForwardOptions {
         logits: LogitsSelection::All,
         hidden_states: true,
         ..ForwardOptions::default()
     };
-    let expected = eager.forward(padded_input(), &options).unwrap();
-    let fused = eager
+    let runs_in = |model: &GptNeoXForCausalLm<B>, mode| {
+        let mut layers = model.layers.iter();
+        layers.all(|layer| layer.attention.precision_mode == mode)
+    };
+    assert!(runs_in(&fused, AttentionPrecisionMode::BackendDefault));
+    let eager = fused
         .clone()
-        .with_attention_precision(AttentionPrecisionMode::BackendDefault);
+        .with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
+    assert!(runs_in(&eager, AttentionPrecisionMode::EagerFp32Softmax));
+    let expected = eager.forward(padded_input(), &options).unwrap();
     let actual = fused.forward(padded_input(), &options).unwrap();
-    assert!(gap(actual.logits, expected.logits) < 2e-5);
+    let relative_gap = |actual: Tensor<B, 3>, expected: Tensor<B, 3>| {
+        let largest: f32 = expected.clone().abs().max().into_scalar();
+        gap(actual, expected) / largest
+    };
+    let difference = relative_gap(actual.logits, expected.logits);
+    assert!(difference < 2e-6, "logits: {difference}");
     for (actual, expected) in actual.hidden_states.into_iter().zip(expected.hidden_states) {
-        assert!(gap(actual, expected) < 2e-5);
+        let difference = relative_gap(actual, expected);
+        assert!(difference < 2e-6, "hidden states: {difference}");
     }
     let points = fused.activation_points();
     let attention = Layer::decoder(1).self_attention();
-    assert!(!points.contains(&attention.scores().info()));
-    assert!(!points.contains(&attention.pattern().info()));
-    assert_eq!(points.len() + 4, eager.activation_points().len());
-    let mut restored = fused;
-    restored.set_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
-    assert_eq!(restored.activation_points(), eager.activation_points());
+    assert!(points.contains(&attention.scores().info()));
+    assert!(points.contains(&attention.pattern().info()));
+    assert_eq!(points, eager.activation_points());
+}
+
+/// An F16 model whose scores exceed the F16 range gives the logits of its F32 copy.
+///
+/// Pythia is published in F16 and has such scores. Here the last channel of every query and
+/// key, which RoPE does not rotate, is 300. That adds 90,000 to every product `q . k` and
+/// changes no probability.
+#[test]
+fn half_precision_models_survive_scores_beyond_their_range() {
+    let mut model = two_layer(true);
+    for layer in &mut model.layers {
+        fix_last_channels(&mut layer.attention.q_proj, 4, 300.0);
+        fix_last_channels(&mut layer.attention.k_proj, 4, 300.0);
+    }
+    let options = ForwardOptions {
+        logits: LogitsSelection::All,
+        ..ForwardOptions::default()
+    };
+    let logits = |model: &GptNeoXForCausalLm<B>| {
+        let output = model.forward(padded_input(), &options).unwrap();
+        output.logits.cast(DType::F32)
+    };
+    let expected = logits(&model);
+    let mut half = model.map(&mut Cast(DType::F16));
+    let difference = gap(logits(&half), expected.clone());
+    assert!(difference < 2e-2, "F16 is off by {difference}");
+    half.set_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
+    let difference = gap(logits(&half), expected);
+    assert!(
+        difference.is_nan() || difference >= 0.1,
+        "the eager graph is off by {difference} only"
+    );
 }
 
 /// Hidden states are the embedding, every block output, and the final normalized state.
@@ -922,10 +968,9 @@ fn edited_norm_widths_and_dtypes_are_enforced() {
 fn replacement_head_width_with_an_odd_rotary_prefix_is_rejected() {
     let mut model = two_layer(true);
     // hidden 8 = 4 heads of width 2; the configured rotary fraction 0.5 rotates one channel.
-    let mut attention = crate::attention::GroupedQueryAttentionConfig::new(8, 4, 4, 2)
+    let attention = crate::attention::GroupedQueryAttentionConfig::new(8, 4, 4, 2)
         .init(&Default::default())
         .unwrap();
-    attention.precision_mode = AttentionPrecisionMode::EagerFp32Softmax;
     model.layers[1].attention = attention;
     model
         .validate_parameters()

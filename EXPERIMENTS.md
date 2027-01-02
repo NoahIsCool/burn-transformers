@@ -370,7 +370,9 @@ token on its own.
   and capture them in the closure. `edit_at` and `observe_at` also pass a
   `Site`: which pass, and which columns.
 - An edited key or value is what enters the cache, so later tokens attend to
-  it. Edits of other activations act through what they change downstream.
+  it. A recurrent state likewise keeps what edits of its
+  [points](#look-inside-a-recurrent-mixer) did to it. Edits of other activations
+  act through what they change downstream.
 - The last generated token is never read back, so its column has no
   activations. In a batch this holds for the last token of every row; from
   there on, a row that has ended reads zero.
@@ -386,6 +388,12 @@ token on its own.
   those of its keys that its mask then hides, and reads zero for keys that only
   a later pass holds. An edit of scores that compares keys, or that combines
   rows of unequal padding, must leave both out.
+- Nemotron-H computes two things differently with a cache, with and without
+  hooks, because its reference does. A pass with several tokens of a row raises
+  each learned time step of a Mamba-2 mixer to `time_step_min`, and a row that
+  continues with a single token does not. And in a complete pass the short
+  convolution reads padding between two tokens of a row, which a cache leaves
+  out.
 - A failing action aborts the pass before the cache changes.
 
 For your own decoding loop, call `prefill_with_hooks` and `decode_with_hooks`.
@@ -399,17 +407,17 @@ Beam search and speculative decoding take no hooks.
 To steer the answers to many requests at once, [serve a steered
 model](SERVING.md#serve-a-steered-model).
 
-The Llama family and Gemma support this. `AutoCausalConfig::supports_cached_hooks`
-reports it per family; other families return `Error::BackendCapability` and
-offer the stateless `forward_with_hooks`.
+Every family that `AutoCausalLm` loads supports this, except Muse Glimmer.
+`AutoCausalConfig::supports_cached_hooks` reports it per family. Muse Glimmer returns
+`Error::BackendCapability` and offers the stateless `forward_with_hooks`.
 
 ## Insert your own processing
 
 A model can run your computation in two ways. An edit lasts as long as its
 `Hooks`; use it to try something. An added layer belongs to the model: its
 parameters train, save, and move with it, its activations are hook points, and
-it runs in every complete pass. In the Llama family and Gemma it also runs while
-the model generates text with its cache.
+it runs in every complete pass. In every family that `AutoCausalLm` loads, except Muse
+Glimmer, it also runs while the model generates text with its cache.
 
 ### Edit with a module of your own
 
@@ -551,23 +559,24 @@ What works depends on the family of the model:
 
 | Model | Layers run in | You can |
 | --- | --- | --- |
-| Llama family, Gemma | complete, staged, and cached passes | insert, replace, wrap |
+| Llama family, Gemma, Qwen3-MoE, Qwen3.5, gpt-oss, DeepSeek, Nemotron-H | complete, staged, and cached passes | insert, replace, wrap |
 | `ModularCausalLm`, composed from a spec | complete and staged passes | insert, replace, wrap |
-| other decoder-only models | complete and staged passes | insert |
+| Muse Glimmer, GPT-2, GPT-NeoX | complete and staged passes | insert |
 | `ModularSeq2SeqLm`, composed from a spec | complete passes, in both stacks | insert, replace, wrap |
 | T5 | complete passes, in both stacks | insert |
 | `T5Encoder`, an encoder alone | complete and staged passes | insert |
 
 `HookedModel::components()` lists what can be replaced or wrapped:
 `Layer::attention()`, `Layer::mlp()`, and `Layer::block()` of every block, and
-`Layer::cross()`, the cross attention, in the decoder of a `ModularSeq2SeqLm`.
+`Layer::cross()`, the cross attention, in the decoder of a `ModularSeq2SeqLm`. A
+recurrent mixer has the address of the attention whose place it takes. A block of
+Nemotron-H has either a mixer or an MLP, and lists that one.
 
-Text is generated in cached passes, so with a layer only the Llama family and Gemma
-generate any. An extended `AutoCausalLm` of another family refuses to create a decode
-state (`Error::BackendCapability`) once it has a layer. Without `AutoCausalLm`, the
-extended model of such a family, for example of a `GptOssForCausalLm`, does not
-implement `CausalLanguageModel` at all. An extended encoder-decoder model has no
-`Seq2SeqLanguageModel` and no beam search yet.
+Text is generated in cached passes, so with a layer only the models in the first row
+generate any. An extended `AutoCausalLm` of Muse Glimmer refuses to create a decode
+state (`Error::BackendCapability`) once it has a layer, and an extended
+`MuseGlimmerForCausalLm` does not implement `CausalLanguageModel` at all. An extended
+encoder-decoder model has no `Seq2SeqLanguageModel` and no beam search yet.
 
 Good to know when you write a layer:
 
@@ -700,7 +709,7 @@ the catalog does not list fails before computation.
 | `.self_attention().query_input()` / `.key_input()` / `.value_input()` | `[batch, head, token, channel]`: the hidden state that each head reads for its queries, keys, or values. |
 | `.self_attention().head_context()` | Per-query-head context before the output gate and output projection. |
 | `.self_attention().head_output()` | `[batch, head, token, channel]`: what each head adds to the attention's output, in residual width. |
-| `.self_attention().scores()` / `.pattern()` | `[batch, head, query, key]`; scaled and soft-capped scores before bias/masking / effective softmax weights. |
+| `.self_attention().scores()` / `.pattern()` | `[batch, head, query, key]`; scaled and soft-capped scores before bias/masking / effective softmax weights. F32 in F16 and BF16 models, [except with the eager graph](#attention-scores-patterns-and-sinks). |
 | `.router_logits()`, `.expert_ids()`, `.router_weights()`, `.expert_neurons()`, `.expert_outputs()`, `.routed_output()`, `.shared_output()` | The router and the experts of a sparse layer, explained [below](#read-and-change-experts). |
 | `.recurrence()` | What each token writes into the state of a recurrent mixer, lets decay, and reads, explained [below](#look-inside-a-recurrent-mixer). |
 
@@ -737,47 +746,54 @@ Catalogs omit what an execution path cannot expose faithfully. Family specifics:
 | Family | Notes on its catalog |
 | --- | --- |
 | Llama family, Gemma | Every point of the table above that their blocks have. Gemma's embedding point is the `sqrt(d)`-scaled residual, and its `attention.output`/`mlp.output` follow the post-sublayer norms. |
-| gpt-oss | Like the Llama family, but the MLP exposes its [router and experts](#read-and-change-experts) instead of `mlp.pre_activation` and `mlp.activation`. |
-| Qwen3-MoE | Sparse blocks expose the router and experts; dense blocks expose neuron points. `Qwen3MoeModel` is a headless backbone with its own staged execution. |
-| Qwen3.5 / Qwen3.8 | DeltaNet blocks expose mixer input/output and, between them, their [recurrence](#look-inside-a-recurrent-mixer); full-attention blocks expose the attention points; the text backbone and individual blocks are public. |
-| DeepSeek-V2 and V3 | MLA's `kv_latent` (and `query_latent` for low-rank-query checkpoints), the expanded Q/K/V, scores, pattern, and head context; sparse blocks add the router, the routed experts, and the routed and shared branches. Requesting an MLA point makes that layer evaluate one full score plane. |
+| gpt-oss | Like the Llama family, with `attention.sink_probability` after the pattern. Every block exposes its [router and experts](#read-and-change-experts) in place of the neuron points (`mlp.pre_activation`, `mlp.activation`, `mlp.content`, and `mlp.neurons`). |
+| Qwen3-MoE | Like the Llama family; sparse blocks expose the [router and experts](#read-and-change-experts) in place of the neuron points. `Qwen3MoeModel` is a headless backbone with its own staged execution. |
+| Qwen3.5 / Qwen3.8 | Like the Llama family; a DeltaNet block exposes its [recurrence](#look-inside-a-recurrent-mixer) in place of the `self_attention()` points. The text backbone and individual blocks are public. |
+| DeepSeek-V2 and V3 | Like the Llama family, with MLA's `kv_latent` (and `query_latent` for low-rank-query checkpoints). `key` and `value` are the expanded ones of every head. Sparse blocks expose the [router and experts](#read-and-change-experts) in place of the neuron points. In a complete pass, only a request for scores or patterns makes a layer evaluate one full score plane. |
 | Muse Glimmer | Q/K/V, head context, `attention.gate_logits`, `attention.gate`, and the sandwich `post_attention_norm`/`post_feedforward_norm` points; no scores or pattern, because its exact path dispatches backend kernels. |
-| Nemotron-H | Points depend on the block kind: Mamba-2 blocks expose mixer input/output and their recurrence, attention blocks the attention points, dense blocks neuron points, and MoE blocks the router, the routed experts, and the routed and shared branches. |
+| Nemotron-H | A block has one part behind one norm, and the points of that part: a Mamba-2 mixer with its [recurrence](#look-inside-a-recurrent-mixer), an attention, a dense MLP, or a [router and experts](#read-and-change-experts). |
 | T5, GPT-2, GPT-NeoX | The full point set above, with encoder and cross-attention points for T5. GPT-NeoX has no router, so it answers `router_logits` and `auxiliary_losses` requests with empty diagnostics. |
-| Custom modular models | Attention and dense feed-forwards expose every point of the table above, MLA its own points as in DeepSeek-V2, and sparse experts, DeltaNet, and Mamba-2 their full points; differential attention exposes only mixer input/output. `attention.output` and `mlp.output` are what the residual receives, after a norm that follows the branch. |
+| Custom modular models | Attention and dense feed-forwards expose every point of the table above, MLA its own points as in DeepSeek-V2, and sparse experts, DeltaNet, and Mamba-2 their full points; differential attention has the points of every query head: scores and patterns are those of each of a pair's two maps, and the context of a head is its half of the pair's normalized result. `attention.output` and `mlp.output` are what the residual receives, after a norm that follows the branch. |
 
 `residual.mid`, the norms' divisors, the inputs and outputs of single heads, and
-`mlp.content` and `mlp.neurons` exist in the Llama family, Gemma, and custom modular
-models so far. Elsewhere, a head's `head_context` times its output matrix
+`mlp.content` and `mlp.neurons` are still missing in Muse Glimmer, T5, GPT-2, and
+GPT-NeoX. There, a head's `head_context` times its output matrix
 ([below](#read-weights-and-logits)) is its output, if the attention has no output gate.
 
-With padding, the points of the Llama family, Gemma, gpt-oss, and the T5
-decoder carry validity masks: padded entries read as zero before observers run
-and stay zero after edits, so an edit cannot revive a padded token or leak it
+With padding, the points of T5's decoder and of every family that `AutoCausalLm` loads,
+except Muse Glimmer, carry validity masks: padded entries read as zero before observers
+run and stay zero after edits, so an edit cannot revive a padded token or leak it
 into a valid query. T5 padded decoder hooks use the original rectangular token
 indices, even with left padding or holes; logical positions follow valid-token
-order. In other families padded keys are excluded from attention, but padded
+order. In other models padded keys are excluded from attention, but padded
 activations are not guaranteed to be zero; select valid tokens explicitly. The
 IDs, neurons, and outputs of experts and the points of a recurrence read zero at
-padding in every family.
+padding in every model.
 
 ### Attention scores, patterns, and sinks
 
 Fused attention kernels never expose scores or patterns, so requesting either
-evaluates that layer's attention with the eager graph, for that call only. It
-materializes the full quadratic attention matrix; provide the memory or select
-short sequences. The Llama family, Gemma, standalone attention, and attention in
-composed blocks do this by themselves.
+makes that layer form both matrices, for that call only. They grow with the square
+of the text; provide the memory or select short sequences. Standalone attention,
+composed models, GPT-2, GPT-NeoX, and the families that `AutoCausalLm` loads, except
+Muse Glimmer, do this by themselves.
 
-`AttentionPrecisionMode::EagerFp32Softmax` runs the eager graph always, with and
-without hooks. gpt-oss, GPT-2, GPT-NeoX, T5, Nemotron-H, and the Qwen families
-list scores and patterns only in that mode so far. Custom models, the Llama
+In F16 and BF16 models, attention is evaluated in F32, and only its output is rounded
+to the dtype of the model, as in PyTorch's `scaled_dot_product_attention`. Scores and
+patterns are therefore F32 there (`AttentionPrecisionMode::matrix_dtype`), and an edit
+has to return F32.
+
+`AttentionPrecisionMode::EagerFp32Softmax` instead runs the eager graph of
+Transformers, with and without hooks. It rounds the scores and the pattern to the dtype
+of the model. In F16 a score beyond 65,504 then overflows, as it does in Transformers:
+the published Pythia-160m returns NaN with it. Muse Glimmer runs this graph in F16 and
+BF16, and T5 lists scores and patterns only in that mode so far. Custom models, the Llama
 family, Gemma, gpt-oss, GPT-2, and GPT-NeoX expose
 `with_attention_precision` (GPT-2 and GPT-NeoX also `set_attention_precision`);
-standalone attention uses `GroupedQueryAttentionConfig::with_precision_mode`, and
-the attention modules of the other three have a public `precision_mode` field. For
-a loaded `AutoCausalLm`, take the concrete variant from `loaded.into_model()`
-first. Check the resulting catalog.
+standalone attention uses `GroupedQueryAttentionConfig::with_precision_mode`, and the
+attention modules of T5, Nemotron-H, and the Qwen families have a public
+`precision_mode` field. For a loaded `AutoCausalLm`, take the concrete variant from
+`loaded.into_model()` first. Check the resulting catalog.
 
 <!-- doctest-context modular-model
 use burn::tensor::backend::Backend;
@@ -793,21 +809,18 @@ use transformers::attention::AttentionPrecisionMode;
 let model = model.with_attention_precision(AttentionPrecisionMode::EagerFp32Softmax);
 ```
 
-Q/K/V and head-context hooks preserve the configured attention dispatch. The
-eager and the fused graph agree up to rounding, which is coarse in F16; compare
-an intervention with a clean run that captures the same points, or select the
-eager mode for both. Gemma's scores are soft-capped before masking, as in the
-reference.
+Q/K/V and head-context hooks preserve the configured attention dispatch. A pass that
+forms the matrices and one that does not agree up to the rounding of F32 sums; compare
+an intervention with a clean run that captures the same points if that matters.
+Gemma's scores are soft-capped before masking, as in the reference.
 
 With learned attention sinks (gpt-oss), each softmax row includes one sink
 logit that is dropped afterwards, so an emitted pattern row sums to
 `1 - p_sink`. The derived, read-only point `AttentionPoints::sink_probability`
-(`[batch, head, query]`) exposes `p_sink = 1 - sum_k pattern`. Models composed
-from a spec list it for attention with sinks, grouped-query attention emits it
-when you call it yourself, and your own attention does so with
-`Hooks::apply_sink_probability`. The catalog of gpt-oss does not list it yet, so
-capture its pattern and subtract. Edit the pattern, not the sink probability, to
-change the computation.
+(`[batch, head, query]`) exposes `p_sink = 1 - sum_k pattern`. gpt-oss, composed
+models, and grouped-query attention with sinks that you call yourself list and emit it;
+your own attention does so with `Hooks::apply_sink_probability`. Edit the pattern, not
+the sink probability, to change the computation.
 
 ### Read and change experts
 
@@ -1272,6 +1285,18 @@ explicit reference graph already exposes scores and patterns with F32 softmax;
 no additional precision switch is required. It materializes expanded K/V and
 the full attention matrix. The example owns its adapter as a registered module.
 
+While DeepSeek generates text, its cache holds latents. An edited `kv_latent` is stored
+as you edited it, and later tokens read it. An edited `key` or `value`, or an edited
+`key_input` or `value_input` of single heads, has no latent. From that pass on the decode
+state also holds the keys and values of all heads of that layer, about nine times the
+memory of its latents in DeepSeek-V2-Lite, and `DeepseekV2DecodeState::expanded_layers`
+lists such layers. A capture alone never does this, except one that keeps gradients. The
+state remembers the calls with such an edit, not the tokens that it reached: the layer
+returns to its latents when a reset, a truncation, a rollback, a new order of the rows, or
+another text in a row leaves no token of these calls. A
+[copied row](SERVING.md#decode-states-that-can-be-copied-and-saved) takes its edits along.
+Only `DecodeState::save` refuses a state with such a layer, because a file holds latents.
+
 ## Build your own architecture
 
 `DecoderSpec` (causal stacks) and `Seq2SeqSpec` (encoder-decoder) describe a
@@ -1435,10 +1460,10 @@ prefix arithmetic, and `prompt_lookup_draft` for draft-model-free speculation.
 
 ## Current boundaries
 
-Hooks run in the cached passes of the Llama family and Gemma; in every other
-family they run in stateless passes over the complete text. The same holds for
-added layers ([by family](#add-layers-to-a-loaded-model)), and only those two
-families and composed models let a layer replace or wrap a computation. Changed
+Muse Glimmer, T5, GPT-2, GPT-NeoX, and composed models run hooks and added layers in
+stateless passes over the complete text, not while they generate it with a cache, and
+the first four let a layer neither replace nor wrap a computation
+([by family](#add-layers-to-a-loaded-model)). Changed
 bidirectional computation requires a fresh full-sequence execution. Recurrent
 architectures keep their explicit capability restrictions. Inside a Nemotron-H transaction, multi-token steps
 follow token-by-token decode semantics, which can differ from a multi-token

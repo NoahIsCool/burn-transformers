@@ -863,10 +863,8 @@ fn head_form(mixer: &MixerSpec) -> HeadForm {
         MixerSpec::Attention(attention) => form(attention),
         MixerSpec::SlidingAttention(sliding) => form(&sliding.attention),
         MixerSpec::AttentionWithOptions { attention, .. } => form(attention),
-        MixerSpec::Mla(_) => HeadForm::Direct,
-        MixerSpec::DifferentialAttention(_) | MixerSpec::DeltaNet { .. } | MixerSpec::Mamba2(_) => {
-            HeadForm::Absent
-        }
+        MixerSpec::Mla(_) | MixerSpec::DifferentialAttention(_) => HeadForm::Direct,
+        MixerSpec::DeltaNet { .. } | MixerSpec::Mamba2(_) => HeadForm::Absent,
     }
 }
 

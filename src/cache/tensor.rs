@@ -77,6 +77,7 @@ mod state;
 pub(crate) use allocation::{validate_repeated_allocation, validate_tensor_shape};
 pub use error::{TensorCacheError, TensorCacheResult};
 pub(crate) use focus::RowFocus;
+pub(crate) use kv::KvRowPlan;
 pub use kv::{
     KvBatchAppend, KvBatchRead, KvBatchReadPlan, KvBatchSegment, KvCacheRead, KvCacheReadSegment,
     KvCacheStorage, NativeKvCache, NativeKvCacheSpec,

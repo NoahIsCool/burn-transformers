@@ -70,8 +70,9 @@ than the encoder.
 ## Generate with hooks
 
 `generate_causal_with_hooks` takes the same request and a [`Hooks`](./hooks.md) value,
-and still uses the cache at every step. So far this works for checkpoints of the Llama
-family and Gemma; other models can [rerun the whole text](#rerun-the-whole-text) instead.
+and still uses the cache at every step. This works for every checkpoint that `AutoCausalLm`
+loads except Muse Glimmer; other models can [rerun the whole text](#rerun-the-whole-text)
+instead.
 Tokens are numbered over the whole text: first the prompt with its padding, then the new
 tokens.
 
@@ -121,15 +122,15 @@ fn steer<B: Backend, M: HookedCausalLanguageModel<B>>(
 ### Generate with added layers
 
 A checkpoint with [layers of your own](./added-layers.md) is a model like any other: pass the
-`ExtendedModel` to `generate_causal` or `generate_causal_with_hooks`. This too works only for
-the Llama family and Gemma. For another family that `AutoCausalLm` loads, generation ends with
-an error once a layer is added. With a model built from a spec, GPT-2, Pythia, or T5, the
-call does not compile. For decoders, use the next section instead.
+`ExtendedModel` to `generate_causal` or `generate_causal_with_hooks`. This too works for every
+checkpoint that `AutoCausalLm` loads except Muse Glimmer, where generation ends with an error
+once a layer is added. With a model built from a spec, GPT-2, Pythia, or T5, the call does not
+compile. For decoders, use the next section instead.
 
 ### Rerun the whole text
 
 Without a cache, every new token costs a pass over the complete text. That is slower, but
-it works for every causal model: other families, GPT-2 and Pythia, and models you build.
+it works for every causal model, also for Muse Glimmer, GPT-2, Pythia, and models you build.
 
 ```rust
 # use burn::tensor::{Int, Tensor, backend::Backend};

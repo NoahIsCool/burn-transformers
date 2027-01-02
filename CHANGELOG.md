@@ -78,9 +78,12 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   captures and edits, and `Hooks::run_passes` joins your own decoding loop
   (`SequencePlan`, `PassLayout`, and `KeyAxis` describe it). Actions address the
   whole text by column, and as long as edits treat tokens independently, results
-  equal one stateless hooked pass over it. Implemented by the Llama family and
-  Gemma, and dispatched by `AutoCausalLm`
-  (`AutoCausalConfig::supports_cached_hooks`).
+  equal one stateless hooked pass over it. Implemented by the Llama family, Gemma,
+  Qwen3-MoE, Qwen3.5, gpt-oss, DeepSeek, and Nemotron-H, and dispatched by
+  `AutoCausalLm` (`AutoCausalConfig::supports_cached_hooks`). DeepSeek's cache holds
+  latents. An edited key or value has none, so the decode state then also holds the keys
+  and values of that layer (`DeepseekV2DecodeState::expanded_layers`) as long as the
+  cache has a token of a call that edited them.
 - Sparse dictionaries (`dictionary`, guide: [DICTIONARIES.md](DICTIONARIES.md)):
   `SparseAutoencoder`, `Transcoder`, and `CrossLayerTranscoder` as Burn modules
   with ReLU, gated, JumpReLU, TopK, GroupMax, and BatchTopK features and their
@@ -99,7 +102,7 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   MLP, or a block (`replace`), or around one (`wrap`). They train and save with
   the model and add their activations to its catalog. Inserted layers run in the
   stateless passes of every family, and in staged passes where a model has them.
-  The Llama family and Gemma also run layers in cached passes, that is during
+  The families with hooks in cached execution also run layers there, that is during
   generation. They and composed models list the computations that a layer can
   replace in `HookedModel::components`; models of your own offer some with
   `Hooks::around`.
@@ -127,7 +130,8 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   final norm and vocabulary head on any hidden state (`logit_lens`) and on parts of
   the last one (`component_logits`, `token_logits`, `constant_logits`). Example:
   `logit_attribution`.
-- Points inside a block, in the Llama family, Gemma, and composed models:
+- Points inside a block, in composed models and the families with hooks in cached
+  execution:
   `Layer::residual_mid`, `mlp_content`, and `mlp_neurons`; what each head reads and
   writes (`AttentionPoints::query_input`, `key_input`, `value_input`, `head_output`,
   and `output_gate`); and the divisors of the norms (`Layer::attention_norm_scale`,
@@ -156,12 +160,11 @@ are collected in [MIGRATION.md](MIGRATION.md#upgrading-from-010).
   with `capture_with_grad`; no parameter needs to require gradients. It is the
   first-order effect of an edit there, so it is zero at padding and at attention
   links that a query may not use.
-- Grouped-query attention evaluates its eager graph whenever a hook requests
-  scores, the pattern, or the sink probability, so the Llama family, Gemma, and
-  composed attention blocks list these points in every precision mode, and the
-  first two families'
-  `ForwardOptions::attentions` works in stateless and cached passes without a
-  switch. `GroupedQueryAttention::activation_points`,
+- Grouped-query attention forms its score and probability matrices whenever a hook
+  requests scores, the pattern, or the sink probability, so composed models and the families
+  with hooks in cached execution list these points in every precision mode, and
+  `ForwardOptions::attentions` works in the stateless and cached passes of these
+  families without a switch. `GroupedQueryAttention::activation_points`,
   `AttentionProjection::with_hooks`, and `attend_cached_with_hooks` give custom
   cached attention the same points. A kernel of your own that leaves a costly
   activation out where `Hooks::needs_point` does not ask for it tells its shape
@@ -537,12 +540,16 @@ code written against unreleased sources.
 - **GPT-NeoX** `hidden_states` has `L + 2` entries (embedding, every block, final
   norm): crate index `L + 1` is Transformers' index `L`. Its activation points
   are listed in emission order.
-- **Padding in hooked passes.** The Llama family, Gemma, gpt-oss, and T5's decoder
-  zero the padding only of activations that an action reads, so their captures read
-  zero there as before. The hidden states that a hooked pass over a padded batch
-  returns were zero at padding too. They now hold what the model computes there, which
-  is what a plain pass computes, unless an action reads an activation before them.
-  That activation is then zero at padding, and the states after it follow from that.
+- **Qwen3-MoE's sliding window with padding between tokens.** A complete pass now
+  counts the tokens between a query and a key, not the columns, as the decode cache and
+  the other families do. The published Qwen3-30B-A3B leaves the window off.
+- **Padding in hooked passes.** Captures now read zero at padding in Qwen3-MoE, Qwen3.5,
+  DeepSeek, and Nemotron-H too, as they did in the Llama family, Gemma, gpt-oss, and
+  T5's decoder. All of them zero only the activations that an action reads. The hidden
+  states that a hooked pass over a padded batch returns were zero at padding too. They
+  now hold what the model computes there, which is what a plain pass computes, unless an
+  action reads an activation before them. That activation is then zero at padding, and
+  the states after it follow from that.
 - **Error kinds and messages.** Runtime hook failures are `Error::Intervention`.
   GPT-2 and GPT-NeoX token, position, mask, and logits-selection errors are
   `Error::Shape` (device mismatches `BackendCapability`); T5 decode-device
@@ -689,6 +696,9 @@ code written against unreleased sources.
   ([docs/upstream/24](docs/upstream/24-cubecl-scatter-nd-batch-axes.md)).
   Measured on Metal; CUDA and ROCm run the same kernel. Greedy decoding, top-k or
   min-p alone, and everything on the CPU were right.
+- Cached passes of Qwen3.5 refuse a model whose attention blocks were given
+  rotary settings of their own in `layer_rope`. They silently used `rope` for
+  every block, so generated text did not follow the forward pass.
 - Wrong results on GPUs from reshaped views. When a view (a slice, or a
   transposed or expanded tensor) ends in an extent of one and gains a dimension
   anywhere but in front, Burn 0.21's CubeCL backends read other elements of the
@@ -870,6 +880,21 @@ code written against unreleased sources.
   sigmoid to the activation dtype before the product (BF16 `SiLU(2.8125)` was
   `2.640625` instead of `2.65625`). F32 and F64 evaluation is unchanged, and
   the clamped SwiGLU keeps gpt-oss's operation-by-operation graph.
+- Attention in F16 and BF16 models is evaluated in F32 and its output rounded once,
+  as in PyTorch's `scaled_dot_product_attention`, on every backend and with
+  gradients. Burn's composed attention forms the scores in the dtype of the model
+  ([docs/upstream/29](docs/upstream/29-attention-half-precision.md)). In F16 a score
+  beyond 65,504 is infinite, and in Pythia-160m, which is stored in F16, a query and a
+  key multiply to 680,000: its logits were NaN on the CPU and on Metal. GPT-2 and
+  GPT-NeoX started in the eager graph of Transformers, which overflows as well; they now
+  start in `AttentionPrecisionMode::BackendDefault` and still offer scores and patterns.
+  Outside the eager graph both have dtype F32 in half-precision models
+  (`AttentionPrecisionMode::matrix_dtype`). Multi-head latent attention follows the same
+  rule. Muse Glimmer keeps the eager graph in F16 and BF16.
+  This costs speed on Metal, mostly because Burn 0.21 has a slower kernel for small
+  matrix products in F32 than in F16: SmolLM-135M in F16 decodes 28 tokens per second on
+  an M3 Max instead of 42, and reads a prompt of 512 tokens at 9,600 instead of 11,600
+  tokens per second. F32 models are as fast as before.
 - Attention: the eager graph (`AttentionPrecisionMode::EagerFp32Softmax`)
   multiplies F16 and BF16 `Q K^T` by the unrounded score scale in F32 and
   rounds once, as Transformers' eager `torch.matmul(query, key.T) * scaling`
@@ -877,11 +902,8 @@ code written against unreleased sources.
   activation dtype first, which for `1 / sqrt(128)` moved 2.4% of BF16 and
   15.5% of F16 scores by one unit in the last place. The eager graph is
   Muse-Glimmer's default in F16 and BF16, whose 128-wide heads make this a
-  change of its default half-precision numerics; the default of GPT-2 and
-  GPT-NeoX, where it is a no-op wherever the head width makes the scale a
-  power of two (GPT-2's 64-wide heads give `1/8`); and the graph of every
-  score or pattern hook. F32 and F64 are unchanged, and so is the fused path,
-  which every other family uses by default.
+  change of its default half-precision numerics; every other model runs it only
+  if you select it. F32 and F64 are unchanged.
 - Attention: on Flex, the eager graph's two F16 matrix products (`Q K^T` and
   probabilities times values) are summed in F32 and rounded once, as
   `torch.matmul` sums half-precision operands on the CPU and MPS. Burn Flex
@@ -1001,6 +1023,19 @@ code written against unreleased sources.
 - Chat templates: the renderer reads `\r\n` and `\r` in template source as
   `\n`, as Jinja2 does, and keeps the newline right after `{% raw %}`, which
   Jinja2 does not trim and MiniJinja did.
+- Hooks in staged passes: in the Llama family, Gemma, gpt-oss, Qwen3-MoE,
+  Qwen3.5, DeepSeek, and Nemotron-H, captures showed at padding what the model
+  computed there, and an edit could change it. A point that an action reads is
+  zero at padding now, as in a complete pass. Results at tokens were never
+  affected.
+- Attention policies in staged passes of Qwen3-MoE and Nemotron-H take the place
+  of a block's window, as in the other families. The window stayed beside the
+  policy, so a policy could not show a token anything outside it. Published
+  checkpoints of these families have no window.
+- Random parameters of new models: a first pass with hooks on the experts of
+  Qwen3-MoE, gpt-oss, DeepSeek, or Nemotron-H draws the same parameters from a
+  seed as a plain pass does. Listing the activation points of a model draws
+  none; before, it drew the up projection of every dense network.
 - Hooks in cached passes: a capture of `self_attention().head_output()` that
   covers nothing but padding could not be read (`capture is unavailable; no
   pass emitted or skipped its point`) when another action made the same passes
@@ -1109,7 +1144,7 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
 
 ### Verification
 
-- 27 Verus harnesses (3,524 verified, 0 errors, over 148 source files) prove
+- 27 Verus harnesses (3,529 verified, 0 errors, over 148 source files) prove
   the integer planning of the cache ledger and rings, what a copied row of a
   decode state contains, how the serving engine divides, places, and pauses its
   work, attention chunking and projection widths, checkpoint layout, naming,
@@ -1165,7 +1200,10 @@ earlier row-by-row or per-chunk algorithm, which each test keeps as an oracle.
   runs, not ignored, on Burn's CubeCL CPU backend (`--features cpu`), which
   reshapes like the GPU backends. The suite's deviation measure, which the
   real-checkpoint gates now share, fails NaN and infinite values instead of
-  ignoring them.
+  ignoring them. For families with hooks in cached passes the suite compares
+  every activation, with and without edits at every point, in complete and in
+  cached passes. With the `autodiff` feature it compares the gradients at every
+  activation and of every parameter, for every causal model.
 - `tests/burn_contracts.rs` compares the Burn operations that proofs rely on
   with their stated contracts, element by element, on Flex and on each GPU
   backend that is enabled, and pins which reshapes Burn 0.21's CubeCL backends

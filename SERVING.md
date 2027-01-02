@@ -532,5 +532,8 @@ restored.load(Path::new("document.safetensors"), identity)?;
   as untrusted input. A file holds what the model derived from the text, so it
   is as confidential as the text itself; it gets the permissions of any new
   file, even where it replaces one with stricter permissions.
+- Keys and values that [hooks](EXPERIMENTS.md#steer-and-read-generated-text) edited are part
+  of a row and move with it. Only a DeepSeek state cannot be saved while it holds some,
+  because its files store latents.
 - A T5 state cannot be narrowed with `focus_rows`, because its encoder output
   belongs to the whole batch, and the engine serves decoder-only models.

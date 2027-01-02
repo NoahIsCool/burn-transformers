@@ -3,49 +3,61 @@
 //! All attention layers share one preallocated cache group laid out as
 //! `[batch, kv_heads, capacity, head_dim]` per key/value tensor. Every call
 //! arranges the batch in the compact right-padded layout of
-//! [`CompactBatch`] (row `b`'s valid tokens first; slot `i` is cache
-//! position `L_b + i`) and runs each layer once over all rows: attention
-//! writes the new rotated keys and values into their slots ahead of time and
-//! attends over one view of `[0, L_b + n_b)`, with sliding-window layers
-//! excluding keys older than their window, and the routed experts dispatch
-//! all rows' tokens together (one routing readback per sparse layer, not one
-//! per row). Every layer's write is recorded in one step and published only
-//! after the vocabulary projection, so a returned `Err` leaves every length
-//! and readable cache position unchanged.
+//! [`CompactCall`] (row `b`'s valid tokens first; slot `i` is cache
+//! position `L_b + i`) and runs each layer once over all rows. Attention
+//! runs over [`CachedKeys`]: it writes the new rotated keys and values into
+//! their slots ahead of time and attends over one view of `[0, L_b + n_b)`,
+//! with sliding-window layers excluding keys older than their window. The
+//! routed experts dispatch all rows' tokens together (one routing readback
+//! per sparse layer, not one per row). Every layer's write is recorded in one
+//! step and published only after the vocabulary projection, so a returned
+//! `Err` leaves every length and readable cache position unchanged.
 //!
 //! Rectangular masks are semantic: invalid columns neither consume RoPE
 //! positions nor enter the cache, and their outputs and router logits are
 //! zero. Decode permits a fully masked row, defining it as an exact
 //! zero-output/no-state-change operation so finished sequences can remain in
 //! a heterogeneous batch. Prefill rejects empty prompt rows.
+//!
+//! Hooks see the points of the stateless pass. Tokens are addressed by the
+//! caller's columns and attention keys by cache position. Actions run before
+//! the step is published, so a failing one leaves the state as it was. An
+//! edited key or value is what the cache stores.
 
 use core::num::NonZeroUsize;
 use std::path::Path;
 
-use burn::tensor::{Int, Tensor, backend::Backend};
+use burn::tensor::backend::Backend;
 
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
-    architecture::DecodeState as ArchitectureDecodeState,
+    architecture::{DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel},
     cache::{
         CacheConfig, KvCacheStorage, NativeKvCacheSpec, RowCopy, TensorCacheError,
         TensorDecodeState, TensorStepWrites,
     },
-    intervention::Layer,
+    intervention::Hooks,
     models::{
+        llama::model::graph::attention_patterns,
         qwen3_5::{
-            model::batch::{CachedAttention, CompactBatch, uncacheable_rotary_context},
+            model::batch::uncacheable_rotary_context,
             plan::{call_rotary_context, first_context_above},
         },
         shared::{
-            EmptyRows, StatefulContract, StatefulRows, ensure_same_device, prepare_stateful_rows,
-            select_hidden_with_last_columns, session::forward_session_operations,
+            EmptyRows, StatefulContract, StatefulRows,
+            cached_keys::{
+                CacheGroup, CacheLayout, CacheSlot, CachedKeys, CompactCall, pass_layout,
+            },
+            ensure_same_device,
+            patterns::{reject_nested_attentions, with_attention_patterns},
+            prepare_stateful_rows,
+            session::forward_session_operations,
             validate_logits_selection,
         },
     },
 };
 
-use super::{INPUT_NAMES, Qwen3MoeBackboneOutput, Qwen3MoeForCausalLm, Qwen3MoeModel};
+use super::{INPUT_NAMES, Qwen3MoeForCausalLm};
 
 /// Single homogeneous native-KV cache group used by all decoder layers.
 const NATIVE_KV_GROUP: usize = 0;
@@ -77,8 +89,8 @@ impl StatefulPhase {
 pub struct Qwen3MoeDecodeState<B: Backend> {
     /// Shared physical cache tensors and logical per-sequence cursors.
     tensors: TensorDecodeState<B>,
-    /// Validated native-head geometry used to reject incompatible models.
-    spec: NativeKvCacheSpec,
+    /// The group that every layer lives in, used to reject incompatible models.
+    layout: CacheLayout,
 }
 
 impl<B: Backend> Qwen3MoeDecodeState<B> {
@@ -105,15 +117,9 @@ impl<B: Backend> Qwen3MoeDecodeState<B> {
                 "must fit Burn's portable signed position-index range",
             ));
         }
-        let spec = cache_spec(model)?;
-        let mut tensors = TensorDecodeState::new(config, batch_size, device)?;
-        let group = tensors.main_mut().add_native_kv(spec)?;
-        if group != NATIVE_KV_GROUP {
-            return Err(Error::Cache(format!(
-                "Qwen3 MoE native-KV group index must be {NATIVE_KV_GROUP}, found {group}"
-            )));
-        }
-        Ok(Self { tensors, spec })
+        let layout = cache_layout(model)?;
+        let tensors = layout.allocate(config, batch_size, device)?;
+        Ok(Self { tensors, layout })
     }
 
     /// Borrows the generic cache for diagnostics and lifecycle integration.
@@ -125,16 +131,13 @@ impl<B: Backend> Qwen3MoeDecodeState<B> {
     /// Returns the number of attention layers in the preallocated group.
     #[must_use]
     pub const fn layer_count(&self) -> usize {
-        self.spec.layers()
+        self.layout.slots.len()
     }
 
     /// Checks that this state belongs to the supplied model and remains intact.
     fn validate_for_model(&self, model: &Qwen3MoeForCausalLm<B>) -> Result<()> {
-        let expected = cache_spec(model)?;
-        if self.spec != expected
-            || self.tensors.main().native_kv_count() != 1
-            || self.tensors.main().native_kv(NATIVE_KV_GROUP)?.spec() != expected
-        {
+        let expected = cache_layout(model)?;
+        if self.layout != expected || !expected.is_held_by(&self.tensors) {
             return Err(Error::Cache(
                 "Qwen3 MoE decode state is incompatible with the model".into(),
             ));
@@ -183,7 +186,7 @@ impl<B: Backend> ArchitectureDecodeState<B> for Qwen3MoeDecodeState<B> {
     fn fork(&self) -> Result<Self> {
         Ok(Self {
             tensors: self.tensors.fork()?,
-            spec: self.spec,
+            layout: self.layout.clone(),
         })
     }
 
@@ -239,7 +242,7 @@ impl<B: Backend> CausalLanguageModel<B> for Qwen3MoeForCausalLm<B> {
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        self.forward_with_decode_state(input, state, options, StatefulPhase::Prefill)
+        self.forward_cached(input, state, options, StatefulPhase::Prefill)
     }
 
     /// Appends valid tokens while fully masked rows retain their state and return zero outputs.
@@ -249,16 +252,31 @@ impl<B: Backend> CausalLanguageModel<B> for Qwen3MoeForCausalLm<B> {
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        self.forward_with_decode_state(
-            CausalLmInput {
-                token_ids: input.token_ids,
-                token_mask: input.token_mask,
-                position_ids: input.position_ids,
-            },
-            state,
-            options,
-            StatefulPhase::Decode,
-        )
+        self.forward_cached(input.into(), state, options, StatefulPhase::Decode)
+    }
+}
+
+impl<B: Backend> HookedCausalLanguageModel<B> for Qwen3MoeForCausalLm<B> {
+    /// Runs [`CausalLanguageModel::prefill`] as one pass of `hooks`.
+    fn prefill_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.forward_cached_with_hooks(input, state, options, StatefulPhase::Prefill, hooks)
+    }
+
+    /// Runs [`CausalLanguageModel::decode`] as one pass of `hooks`.
+    fn decode_with_hooks(
+        &self,
+        input: DecodeInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.forward_cached_with_hooks(input.into(), state, options, StatefulPhase::Decode, hooks)
     }
 }
 
@@ -268,18 +286,52 @@ impl<B: Backend> Qwen3MoeForCausalLm<B> {
     /// If row `b` has committed length `L_b`, its `i`th valid implicit
     /// position is `L_b + i` and its queries see keys `j <= L_b + i` (and, on
     /// a sliding-window layer, `j > L_b + i - window`).
-    fn forward_with_decode_state(
+    /// `options.attentions` captures every layer's probabilities over the cache
+    /// positions of the longest row.
+    fn forward_cached(
         &self,
         input: CausalLmInput<B>,
         state: &mut Qwen3MoeDecodeState<B>,
         options: &ForwardOptions,
         phase: StatefulPhase,
     ) -> Result<CausalLmOutput<B>> {
-        if options.attentions {
-            return Err(Error::BackendCapability(
-                "Qwen3 MoE cached attention probability capture is unavailable".into(),
-            ));
+        let rows = self.check_call(&input, state, options, phase)?;
+        if !options.attentions || rows.is_inactive() {
+            return self.append_rows(&input, &rows, state, options, &mut Hooks::new());
         }
+        let patterns = attention_patterns(self.model.layers.len());
+        with_attention_patterns(patterns, options, |options, hooks| {
+            self.append_rows(&input, &rows, state, options, hooks)
+        })
+    }
+
+    /// Runs [`Self::forward_cached`] inside a pass of `hooks`.
+    ///
+    /// The pass belongs to the sequence that `hooks` is processing, if any, and is a scope
+    /// of its own otherwise. A call in which no row has a token computes nothing: its
+    /// columns count as skipped.
+    fn forward_cached_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Qwen3MoeDecodeState<B>,
+        options: &ForwardOptions,
+        phase: StatefulPhase,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        hooks.discard_results();
+        reject_nested_attentions(options)?;
+        let rows = self.check_call(&input, state, options, phase)?;
+        self.append_rows(&input, &rows, state, options, hooks)
+    }
+
+    /// Validates one call against the model, the state, and the options.
+    fn check_call(
+        &self,
+        input: &CausalLmInput<B>,
+        state: &Qwen3MoeDecodeState<B>,
+        options: &ForwardOptions,
+        phase: StatefulPhase,
+    ) -> Result<StatefulRows> {
         state.validate_for_model(self)?;
         if state.tensors.has_active_transaction() {
             return Err(TensorCacheError::TransactionActive {
@@ -287,243 +339,72 @@ impl<B: Backend> Qwen3MoeForCausalLm<B> {
             }
             .into());
         }
-        let rows = prepare_stateful_input(self, &input, state, phase)?;
+        let rows = prepare_stateful_input(self, input, state, phase)?;
         validate_logits_selection(&options.logits, rows.sequence)?;
-        let retain_router_logits = self.retains_router_logits(options);
-        let device = state.tensors.device().clone();
-        if rows.token_counts.iter().all(|&count| count == 0) {
-            // Every row is finished: an exact no-op with zero outputs.
-            let zeros = |width: usize| {
-                Tensor::<B, 3>::zeros(
-                    [rows.batch, rows.sequence, width],
-                    (&device, self.model.embed_tokens.weight.val().dtype()),
-                )
-            };
-            let sparse_layers = self
-                .model
-                .layers
-                .iter()
-                .filter(|layer| layer.sparse_mlp.is_some())
-                .count();
-            let backbone = Qwen3MoeBackboneOutput {
-                hidden: zeros(self.config().hidden_size),
-                hidden_states: if options.hidden_states {
-                    vec![zeros(self.config().hidden_size); self.model.layers.len() + 2]
-                } else {
-                    Vec::new()
-                },
-                router_logits: if retain_router_logits {
-                    vec![zeros(self.config().num_experts); sparse_layers]
-                } else {
-                    Vec::new()
-                },
-            };
-            return self.finish_cached(&input, &rows, options, backbone);
+        Ok(rows)
+    }
+
+    /// Appends validated rows to the cache in one hook pass and publishes the step.
+    fn append_rows(
+        &self,
+        input: &CausalLmInput<B>,
+        rows: &StatefulRows,
+        state: &mut Qwen3MoeDecodeState<B>,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        let lengths = state.tensors.lengths().to_vec();
+        if rows.is_inactive() {
+            hooks.skip_columns(rows.sequence)?;
+            let longest = lengths.into_iter().max().unwrap_or(0);
+            let requested = self.requested(options);
+            let tokens = input.token_mask.as_ref();
+            let stack = self.model.stack();
+            return stack.inactive_output(rows, longest, options, requested, |routers| {
+                self.auxiliary_loss(routers, tokens)
+            });
         }
-        let layout = CompactBatch::new(
-            &rows.valid_indices,
-            rows.sequence,
-            state.tensors.lengths(),
-            &device,
+        let device = state.tensors.device().clone();
+        let (output, writes) = hooks.run_pass(
+            || self.activation_points(),
+            || pass_layout(rows, &lengths, &device),
+            |hooks| self.run_step(input, rows, state, options, hooks),
         )?;
-        // Padding slots are evaluated (and discarded), so they carry token 0
-        // and position 0 instead of the caller's arbitrary sentinels.
-        let tokens = layout.compact(&input.token_ids, 0);
-        let positions = match &input.position_ids {
-            Some(positions) => layout.compact(positions, 0),
-            None => layout.cache_positions().clone(),
-        };
-        // Verified in `verus/qwen.rs`: the maximum active context, or one.
-        let context = call_rotary_context(&rows.token_counts, &rows.evaluated_contexts);
-        let (compact, writes) = self.model.run_cached(
-            tokens,
-            positions,
-            context,
-            &layout,
-            &mut state.tensors,
-            options.hidden_states,
-            retain_router_logits,
-        )?;
-        let backbone = Qwen3MoeBackboneOutput {
-            hidden: compact.hidden,
-            hidden_states: compact
-                .hidden_states
-                .into_iter()
-                .map(|hidden| layout.restore(hidden))
-                .collect(),
-            router_logits: compact
-                .router_logits
-                .into_iter()
-                .map(|logits| layout.restore(logits))
-                .collect(),
-        };
-        // `Last` reads the compact block directly; other selections restore.
-        let (selected, hidden) = match &options.logits {
-            crate::LogitsSelection::Last => (
-                layout.last(backbone.hidden.clone()),
-                options
-                    .hidden_states
-                    .then(|| layout.restore(backbone.hidden.clone())),
-            ),
-            selection => {
-                let hidden = layout.restore(backbone.hidden.clone());
-                (
-                    select_hidden_with_last_columns(
-                        hidden.clone(),
-                        rows.last_columns(),
-                        selection,
-                    )?,
-                    options.hidden_states.then_some(hidden),
-                )
-            }
-        };
-        let output = self.finish_selected(&input, options, selected, hidden, backbone)?;
         state.tensors.publish_step(writes)?;
         Ok(output)
     }
 
-    /// Finishes an all-inactive call from rectangular zero states.
-    fn finish_cached(
+    /// Computes one step, returning its output and the writes to publish.
+    ///
+    /// Router logits are rectangular with zeros at padding; the stack-wide loss masks
+    /// padding with the caller's token mask.
+    fn run_step(
         &self,
         input: &CausalLmInput<B>,
         rows: &StatefulRows,
+        state: &mut Qwen3MoeDecodeState<B>,
         options: &ForwardOptions,
-        backbone: Qwen3MoeBackboneOutput<B>,
-    ) -> Result<CausalLmOutput<B>> {
-        let selected = select_hidden_with_last_columns(
-            backbone.hidden.clone(),
-            rows.last_columns(),
-            &options.logits,
-        )?;
-        let hidden = options.hidden_states.then(|| backbone.hidden.clone());
-        self.finish_selected(input, options, selected, hidden, backbone)
-    }
-
-    /// Projects selected states and assembles router diagnostics and the auxiliary loss.
-    ///
-    /// Router logits are rectangular with zeros at padding; the stack-wide
-    /// loss masks padding with the caller's token mask.
-    fn finish_selected(
-        &self,
-        input: &CausalLmInput<B>,
-        options: &ForwardOptions,
-        selected: Tensor<B, 3>,
-        final_hidden_state: Option<Tensor<B, 3>>,
-        backbone: Qwen3MoeBackboneOutput<B>,
-    ) -> Result<CausalLmOutput<B>> {
-        let load_balancing_loss = options
-            .auxiliary_losses
-            .then(|| {
-                super::qwen3_moe_load_balancing_loss(
-                    &backbone.router_logits,
-                    self.config().num_experts_per_tok,
-                    input.token_mask.as_ref(),
-                )
-            })
-            .transpose()?;
-        let routers = if options.router_logits || self.config().output_router_logits {
-            backbone
-                .router_logits
-                .into_iter()
-                .map(super::router_diagnostics)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        Ok(CausalLmOutput {
-            logits: self.project_logits(selected)?,
-            final_hidden_state,
-            hidden_states: backbone.hidden_states,
-            attentions: Vec::new(),
-            routers,
-            load_balancing_loss,
-        })
-    }
-}
-
-impl<B: Backend> Qwen3MoeModel<B> {
-    /// Runs every layer once over the compact batch and records its cache writes.
-    ///
-    /// Returns compact `[B, N, ·]` states and router logits with the
-    /// unpublished step.
-    #[allow(clippy::too_many_arguments)]
-    fn run_cached(
-        &self,
-        tokens: Tensor<B, 2, Int>,
-        positions: Tensor<B, 2, Int>,
-        context: usize,
-        layout: &CompactBatch<B>,
-        tensors: &mut TensorDecodeState<B>,
-        retain_hidden_states: bool,
-        retain_router_logits: bool,
-    ) -> Result<(Qwen3MoeBackboneOutput<B>, TensorStepWrites<B>)> {
-        let mut writes = tensors.step(layout.counts())?;
-        let mut hidden = self.embed_tokens.forward(tokens);
-        let mut attention = CachedAttention::new(
-            self.rope,
-            context,
-            positions,
-            hidden.dtype(),
-            tensors,
-            &writes,
-            NATIVE_KV_GROUP,
-        )?;
-        let mut hidden_states = Vec::with_capacity(if retain_hidden_states {
-            self.layers.len() + 2
-        } else {
-            0
-        });
-        if retain_hidden_states {
-            hidden_states.push(hidden.clone());
-        }
-        let mut router_logits = Vec::new();
-        for (index, layer) in self.layers.iter().enumerate() {
-            let window = self
-                .config
-                .layer_sliding_window(index)
-                .map(|window| {
-                    NonZeroUsize::new(window).ok_or_else(|| {
-                        Error::configuration("qwen3_moe.sliding_window", "must be non-zero")
-                    })
-                })
-                .transpose()?;
-            let residual = hidden.clone();
-            let normalized = layer.input_layernorm.forward(hidden);
-            let mixed = attention.attend(
-                &layer.self_attn,
-                normalized,
-                index,
-                window,
-                layout,
-                tensors,
-                &mut writes,
-            )?;
-            let hidden_after_attention = residual + mixed;
-            let normalized = layer
-                .post_attention_layernorm
-                .forward(hidden_after_attention.clone());
-            let (mlp, logits) =
-                layer.feed_forward(normalized, None, Layer::decoder(index), None)?;
-            hidden = hidden_after_attention + mlp;
-            if retain_hidden_states {
-                hidden_states.push(hidden.clone());
-            }
-            if retain_router_logits && let Some(logits) = logits {
-                router_logits.push(logits);
-            }
-        }
-        hidden = self.norm.forward(hidden);
-        if retain_hidden_states {
-            hidden_states.push(hidden.clone());
-        }
-        Ok((
-            Qwen3MoeBackboneOutput {
-                hidden,
-                hidden_states,
-                router_logits,
-            },
-            writes,
-        ))
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(CausalLmOutput<B>, TensorStepWrites<B>)> {
+        let Qwen3MoeDecodeState { tensors, layout } = state;
+        let call = CompactCall::new(input, rows, tensors.lengths())?;
+        // Verified in `verus/qwen.rs`: the maximum active context, or one.
+        let context = call_rotary_context(&rows.token_counts, &rows.evaluated_contexts);
+        let angles = self.model.rotary_tables(call.positions, context)?;
+        let batch = &call.batch;
+        let mut keys = CachedKeys::new(tensors, layout, batch, angles, false)?;
+        let requested = self.requested(options);
+        let stack = self.model.stack();
+        let (hidden, kept) = stack.run(call.tokens, &mut keys, requested, hooks)?;
+        let writes = keys.finish();
+        let selected = batch.select(hidden, &options.logits, rows.last_columns())?;
+        let logits = self.project_logits(selected)?;
+        let output = kept
+            .restore(batch)
+            .into_output(logits, requested, |routers| {
+                self.auxiliary_loss(routers, input.token_mask.as_ref())
+            })?;
+        Ok((output, writes))
     }
 }
 
@@ -568,18 +449,42 @@ fn prepare_stateful_input<B: Backend>(
     Ok(rows)
 }
 
-/// Derives the homogeneous native-KV cache specification from model weights.
-fn cache_spec<B: Backend>(model: &Qwen3MoeForCausalLm<B>) -> Result<NativeKvCacheSpec> {
-    NativeKvCacheSpec::new(
-        model.model.layers.len(),
-        model.config().num_key_value_heads,
-        model.config().head_dim,
+/// Derives the one native-KV group of all layers from the model's weights and window.
+///
+/// Every layer keeps its complete history, also with a sliding window, which
+/// then excludes the older keys.
+fn cache_layout<B: Backend>(model: &Qwen3MoeForCausalLm<B>) -> Result<CacheLayout> {
+    let config = model.config();
+    let layers = model.model.layers.len();
+    let spec = NativeKvCacheSpec::new(
+        layers,
+        config.num_key_value_heads,
+        config.head_dim,
         KvCacheStorage::Full,
-        model.model.embed_tokens.weight.val().dtype(),
-    )
-    .map_err(Into::into)
+        model.model.activation_dtype(),
+    )?;
+    let window = config
+        .layer_sliding_window(0)
+        .map(|window| {
+            NonZeroUsize::new(window)
+                .ok_or_else(|| Error::configuration("qwen3_moe.sliding_window", "must be non-zero"))
+        })
+        .transpose()?;
+    Ok(CacheLayout {
+        slots: (0..layers).map(CacheSlot::Full).collect(),
+        full: Some(CacheGroup {
+            index: NATIVE_KV_GROUP,
+            spec,
+            window,
+        }),
+        ring: None,
+    })
 }
 
 #[cfg(test)]
 #[path = "decode_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hooked_decode_tests.rs"]
+mod hooked_tests;

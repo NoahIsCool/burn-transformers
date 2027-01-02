@@ -20,50 +20,82 @@
 //! [`qwen3_moe_load_balancing_loss`].
 //!
 //! This module deliberately uses the shared attention, normalization, position,
-//! feed-forward, and sparse-dispatch implementations. It owns only the exact
-//! family wiring and output-policy decisions. Cache tensors live in
-//! [`Qwen3MoeDecodeState`] rather than this Burn [`Module`].
+//! feed-forward, and sparse-dispatch implementations, and the block that this family
+//! shares with gpt-oss. It owns only the exact family wiring and output-policy
+//! decisions. Cache tensors live in [`Qwen3MoeDecodeState`] rather than this Burn
+//! [`Module`].
+//!
+//! # Activations
+//!
+//! Complete, staged, and cached passes run the same block code and emit the points that
+//! [`Qwen3MoeForCausalLm::activation_points`] lists, in this order:
+//!
+//! ```text
+//! decoder.embedding
+//! per layer l: residual.pre, attention_norm.scale, attention.input,
+//!              attention.{query_input, key_input, value_input, query, key, value,
+//!              scores, pattern, head_context, head_output}, attention.output,
+//!              residual.mid, mlp_norm.scale, mlp.input,
+//!              dense:  mlp.{pre_activation, activation, content, neurons}
+//!              sparse: mlp.{router_logits, expert_ids, router_weights,
+//!                      expert_neurons, expert_outputs},
+//!              mlp.output, residual.post
+//! decoder.final_norm_scale, decoder.final_norm
+//! ```
+//!
+//! With padding, every point that an action reads is zero at padded tokens and takes no
+//! edit there. Elsewhere padding keeps what the model computed.
+//!
+//! Added layers can replace or wrap every block, its attention, and its feed-forward
+//! network. Where one runs in place of a router there are no router scores: that layer's
+//! diagnostics are empty and the auxiliary loss covers the other layers.
 
 use std::ops::Range;
 
 use burn::{
     module::Module,
     nn::{Embedding, EmbeddingConfig, LinearConfig, LinearLayout},
-    tensor::{Bool, DType, Int, Tensor, activation::softmax, backend::Backend},
+    tensor::{DType, Int, Tensor, activation::softmax, backend::Backend},
 };
 
 use crate::{
     ArchitectureConfig, CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
-    architecture::{HookedModel, ModelWeights, RouterDiagnostics, StagedModel, TokenMask},
-    attention::{
-        AttentionPrecisionMode, GroupedQueryAttention, GroupedQueryAttentionConfig,
-        padding_attention_mask,
-    },
-    experiment::{AttentionPolicy, ExecutionContext, HiddenState},
+    architecture::{HookedModel, ModelWeights, StagedModel, TokenMask},
+    attention::{GroupedQueryAttention, GroupedQueryAttentionConfig},
+    experiment::{ExecutionContext, HiddenState, latest_override},
     feed_forward::{GatedFeedForward, GatedFeedForwardConfig},
-    intervention::{Hooks, Layer, Point, PointInfo, Stack},
+    intervention::{Component, Hooks, Layer, Point, PointInfo, PointValidity, Stack},
     moe::{
         RoutedWeightingPrecision, SparseMoe, SparseMoeConfig, deterministic_top_k,
         load_balancing_loss,
     },
     normalization::{RmsNorm, RmsNormConfig},
     operations,
-    position::{
-        RopeConfig, RotaryAngles, RotaryFrequencies, apply_rotary, rotary_angles_from_frequencies,
-    },
+    position::{RopeConfig, RotaryAngles, RotaryFrequencies, rotary_angles_from_frequencies},
     projection::Projection,
 };
 
 use super::Qwen3MoeConfig;
-use crate::models::shared::{
-    DeferredChecks, InputContract, InputNames, ValidatedInput, check_nonempty_mask,
-    ensure_same_device, select_hidden, validate_input,
+use crate::models::{
+    llama::model::graph::{attention_patterns, decoder_components},
+    shared::{
+        DeferredChecks, InputContract, InputNames, ValidatedInput, check_nonempty_mask,
+        ensure_same_device,
+        padding::{padding_validity, run_padded},
+        patterns::{reject_nested_attentions, with_attention_patterns},
+        routed_decoder::{Diagnostics, MlpOutput, Requested, RoutedLayer, RoutedStack},
+        select_hidden, validate_input,
+    },
 };
 
 mod decode;
+mod sequence;
+#[cfg(test)]
+mod test_support;
 mod weights;
 
 pub use decode::Qwen3MoeDecodeState;
+use sequence::SequenceKeys;
 
 /// Tensor names reported by Qwen3 MoE input errors.
 const INPUT_NAMES: InputNames<'static> = InputNames {
@@ -168,244 +200,57 @@ impl<B: Backend> Qwen3MoeDecoderLayer<B> {
             post_attention_layernorm: norm()?,
         })
     }
+}
 
-    /// Evaluates one stateless block, returning the new residual and a sparse layer's router logits.
-    ///
-    /// `inputs` carries the call's shared rotary tables and exclusion plane
-    /// (see [`PositionTables`]). With `hooks` every point of
-    /// [`Qwen3MoeModel::activation_points`] for block `index` is emitted;
-    /// `policy` overrides the default causal connectivity.
-    fn forward_inner(
-        &self,
-        hidden: Tensor<B, 3>,
-        inputs: &BlockInputs<'_, B>,
-        index: usize,
-        mut hooks: Option<&mut Hooks<'_, B>>,
-        policy: Option<&AttentionPolicy<B>>,
-    ) -> Result<(Tensor<B, 3>, Option<Tensor<B, 3>>)> {
-        let layer = Layer::decoder(index);
-        let hidden = match hooks.as_deref_mut() {
-            Some(hooks) => hooks.apply(layer.residual_pre(), hidden)?,
-            None => hidden,
-        };
-        let residual = hidden.clone();
-        let normalized = self.input_layernorm.forward(hidden);
-        let normalized = match hooks.as_deref_mut() {
-            Some(hooks) => hooks.apply(layer.attention_input(), normalized)?,
-            None => normalized,
-        };
-        let mut projection = self.self_attn.project_self(normalized)?;
-        (projection.query, projection.key) =
-            apply_rotary(projection.query, projection.key, inputs.rotary)?;
-        let [batch, heads, sequence, _] = projection.query.dims();
-        let shape = [batch, heads, sequence, sequence];
-        let mut mask = inputs.mask.map(|plane| plane.clone().expand(shape));
-        let mut bias = None;
-        let mut causal = true;
-        if let Some(policy) = policy {
-            let device = projection.query.device();
-            mask = policy.exclusion_mask(mask, shape, &device)?;
-            bias = policy.expanded_bias(shape, &device)?;
-            causal = policy.causal;
-        }
-        let mixed = match hooks.as_deref_mut() {
-            Some(hooks) => self.self_attn.attend_with_hooks(
-                projection,
-                mask,
-                bias,
-                causal,
-                layer.self_attention(),
-                hooks,
-            )?,
-            None => self.self_attn.attend(projection, mask, bias, causal)?,
-        };
-        let mixed = match hooks.as_deref_mut() {
-            Some(hooks) => hooks.apply(layer.attention_output(), mixed)?,
-            None => mixed,
-        };
-        let hidden = residual + mixed;
-        let residual = hidden.clone();
-        let normalized = self.post_attention_layernorm.forward(hidden);
-        let normalized = match hooks.as_deref_mut() {
-            Some(hooks) => hooks.apply(layer.mlp_input(), normalized)?,
-            None => normalized,
-        };
-        let (mixed, router_logits) =
-            self.feed_forward(normalized, inputs.tokens, layer, hooks.as_deref_mut())?;
-        let mixed = match hooks.as_deref_mut() {
-            Some(hooks) => hooks.apply(layer.mlp_output(), mixed)?,
-            None => mixed,
-        };
-        let hidden = residual + mixed;
-        let hidden = match hooks {
-            Some(hooks) => hooks.apply(layer.residual_post(), hidden)?,
-            None => hidden,
-        };
-        Ok((hidden, router_logits))
+impl<B: Backend> RoutedLayer<B> for Qwen3MoeDecoderLayer<B> {
+    /// Returns the norm of what attention reads.
+    fn attention_norm(&self) -> &RmsNorm<B> {
+        &self.input_layernorm
     }
 
-    /// Runs the routed or dense feed-forward branch and returns sparse router logits.
-    ///
-    /// `hooks` see the points of `layer`. `token_mask` marks the tokens of the pass; at
-    /// the others, which are padding, the points of the experts read zero.
-    pub(super) fn feed_forward(
+    /// Returns the self-attention with query and key norms.
+    fn attention(&self) -> &GroupedQueryAttention<B> {
+        &self.self_attn
+    }
+
+    /// Returns the norm of what the feed-forward network reads.
+    fn mlp_norm(&self) -> &RmsNorm<B> {
+        &self.post_attention_layernorm
+    }
+
+    /// Returns the number of experts of a sparse layer.
+    fn experts(&self) -> Option<usize> {
+        self.sparse_mlp.as_ref().map(|moe| moe.routed.len())
+    }
+
+    /// Runs the routed or dense network and returns a router's raw pre-softmax scores.
+    fn mlp(
         &self,
-        normalized: Tensor<B, 3>,
-        token_mask: Option<&TokenMask<B>>,
+        input: Tensor<B, 3>,
+        tokens: Option<&TokenMask<B>>,
         layer: Layer,
-        hooks: Option<&mut Hooks<'_, B>>,
-    ) -> Result<(Tensor<B, 3>, Option<Tensor<B, 3>>)> {
-        match (&self.sparse_mlp, &self.dense_mlp, hooks) {
-            (Some(moe), None, hooks) => {
-                let output = match hooks {
-                    Some(hooks) => moe.forward_with_hooks(normalized, token_mask, layer, hooks)?,
-                    None => moe.forward(normalized)?,
-                };
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<MlpOutput<B>> {
+        match (&self.sparse_mlp, &self.dense_mlp) {
+            (Some(moe), None) => {
+                let output = moe.forward_with_hooks(input, tokens, layer, hooks)?;
                 Ok((output.hidden_state, Some(output.router_logits)))
             }
-            (None, Some(mlp), None) => Ok((mlp.forward(normalized)?, None)),
-            (None, Some(mlp), Some(hooks)) => {
-                Ok((mlp.forward_with_hooks(normalized, layer, hooks)?, None))
-            }
+            (None, Some(mlp)) => Ok((mlp.forward_with_hooks(input, layer, hooks)?, None)),
             _ => Err(Error::Checkpoint(
                 "Qwen3 MoE layer has an invalid feed-forward topology".into(),
             )),
         }
     }
 
-    /// Lists this block's activation points in emission order.
-    fn activation_points(&self, layer: Layer) -> Vec<PointInfo> {
-        let attention = layer.self_attention();
-        let mut points = vec![
-            layer.residual_pre().info(),
-            layer.attention_input().info(),
-            attention.query().info(),
-            attention.key().info(),
-            attention.value().info(),
-        ];
-        if self.self_attn.precision_mode == AttentionPrecisionMode::EagerFp32Softmax {
-            points.extend([attention.scores().info(), attention.pattern().info()]);
-        }
-        points.extend([
-            attention.head_context().info(),
-            layer.attention_output().info(),
-            layer.mlp_input().info(),
-        ]);
-        if let Some(moe) = &self.sparse_mlp {
-            points.extend(moe.activation_points(layer));
-        } else {
-            points.extend([
-                layer.mlp_pre_activation().info(),
-                layer.mlp_activation().info(),
-            ]);
-        }
-        points.extend([layer.mlp_output().info(), layer.residual_post().info()]);
-        points
-    }
-}
-
-/// Exclusion plane of one sliding window: `(window, plane)`, `None` meaning unrestricted.
-type WindowPlane<B> = (Option<usize>, Option<Tensor<B, 4, Bool>>);
-
-/// Rotary tables and exclusion planes of one stateless call.
-///
-/// Every block shares the positions, evaluated context, and token mask, so
-/// the rotary table is built once (converted once to the activation dtype)
-/// and one `[batch, 1, sequence, sequence]` exclusion plane per distinct
-/// sliding window (padding united with the window rule) is built once; each
-/// block expands its plane to its head count without a copy.
-struct PositionTables<B: Backend> {
-    /// Rotary tables `[batch, 1, sequence, rotary]`.
-    rotary: RotaryAngles<B>,
-    /// Exclusion plane (`true` = excluded) per window; `None` means unrestricted.
-    masks: Vec<WindowPlane<B>>,
-    /// Tokens of the call, unless every column holds one.
-    tokens: Option<TokenMask<B>>,
-}
-
-impl<B: Backend> PositionTables<B> {
-    /// Builds tables for the windows in `windows` (one entry per block is fine).
-    fn new(
-        rope: RopeConfig,
-        positions: &Tensor<B, 2, Int>,
-        token_mask: Option<&TokenMask<B>>,
-        evaluated_context: usize,
-        dtype: DType,
-        windows: impl IntoIterator<Item = Option<usize>>,
-    ) -> Result<Self> {
-        let frequencies = RotaryFrequencies::new(rope, evaluated_context)?;
-        let rotary =
-            rotary_angles_from_frequencies(&frequencies, positions.clone())?.to_dtype(dtype);
-        let [batch, sequence] = positions.dims();
-        let device = positions.device();
-        let padding = padding_attention_mask(token_mask, token_mask, batch, 1, sequence, sequence)?;
-        let mut masks: Vec<WindowPlane<B>> = Vec::new();
-        for window in windows {
-            if masks.iter().any(|(known, _)| *known == window) {
-                continue;
-            }
-            let mask = match window {
-                None => padding.clone(),
-                Some(window) => {
-                    let too_old = window_plane::<B>(sequence, window, &device)?
-                        .expand([batch, 1, sequence, sequence]);
-                    Some(match &padding {
-                        Some(padding) => padding.clone().bool_or(too_old),
-                        None => too_old,
-                    })
-                }
-            };
-            masks.push((window, mask));
-        }
-        Ok(Self {
-            rotary,
-            masks,
-            tokens: token_mask.cloned(),
-        })
-    }
-
-    /// Returns the inputs of a block with sliding window `window`.
-    fn block(&self, window: Option<usize>) -> BlockInputs<'_, B> {
-        BlockInputs {
-            rotary: &self.rotary,
-            mask: self
-                .masks
-                .iter()
-                .find(|(known, _)| *known == window)
-                .and_then(|(_, mask)| mask.as_ref()),
-            tokens: self.tokens.as_ref(),
+    /// Lists the points of the routed or dense network.
+    fn mlp_points(&self, layer: Layer) -> Vec<PointInfo> {
+        match (&self.sparse_mlp, &self.dense_mlp) {
+            (Some(moe), _) => moe.activation_points(layer),
+            (None, Some(mlp)) => mlp.activation_points(layer),
+            (None, None) => Vec::new(),
         }
     }
-}
-
-/// Position-dependent inputs of one block, borrowed from [`PositionTables`].
-struct BlockInputs<'a, B: Backend> {
-    /// Rotary tables `[batch, 1, sequence, rotary]`.
-    rotary: &'a RotaryAngles<B>,
-    /// Exclusion plane `[batch, 1, sequence, sequence]` (padding and window), if any.
-    mask: Option<&'a Tensor<B, 4, Bool>>,
-    /// Tokens of the call, unless every column holds one.
-    tokens: Option<&'a TokenMask<B>>,
-}
-
-/// Builds the left-bounded window plane `excluded(q, k) = k + window <= q` as `[1, 1, S, S]`.
-///
-/// Positions are physical columns, as in the reference stateless graph;
-/// causality is applied separately by the attention kernel.
-fn window_plane<B: Backend>(
-    sequence: usize,
-    window: usize,
-    device: &B::Device,
-) -> Result<Tensor<B, 4, Bool>> {
-    let length = i64::try_from(sequence)
-        .map_err(|_| Error::configuration("qwen3_moe.sliding_window", "sequence exceeds i64"))?;
-    let width = i64::try_from(window)
-        .map_err(|_| Error::configuration("qwen3_moe.sliding_window", "window exceeds i64"))?;
-    let query = Tensor::<B, 1, Int>::arange(0..length, device).reshape([1, 1, sequence, 1]);
-    let key = Tensor::<B, 1, Int>::arange(0..length, device).reshape([1, 1, 1, sequence]);
-    Ok((key + width)
-        .expand([1, 1, sequence, sequence])
-        .lower_equal(query.expand([1, 1, sequence, sequence])))
 }
 
 /// Qwen3 token embedding, decoder stack, and final normalization.
@@ -440,7 +285,21 @@ pub struct Qwen3MoeBackboneOutput<B: Backend> {
     pub hidden_states: Vec<Tensor<B, 3>>,
     /// Raw pre-softmax router scores `[batch, sequence, experts]` of every
     /// sparse layer, in layer order, when requested.
+    ///
+    /// A layer whose router an [added layer](crate::extension::ExtendedModel) replaced
+    /// has no entry.
     pub router_logits: Vec<Tensor<B, 3>>,
+}
+
+impl<B: Backend> Qwen3MoeBackboneOutput<B> {
+    /// Joins the final states of a pass with what it kept.
+    fn new((hidden, kept): (Tensor<B, 3>, Diagnostics<B>)) -> Self {
+        Self {
+            hidden,
+            hidden_states: kept.hidden_states,
+            router_logits: kept.router_logits.into_iter().flatten().collect(),
+        }
+    }
 }
 
 impl<B: Backend> Qwen3MoeModel<B> {
@@ -494,14 +353,21 @@ impl<B: Backend> Qwen3MoeModel<B> {
         retain_hidden_states: bool,
         retain_router_logits: bool,
     ) -> Result<Qwen3MoeBackboneOutput<B>> {
-        self.forward_inner(input, retain_hidden_states, retain_router_logits, None)
+        let requested = Requested {
+            hidden_states: retain_hidden_states,
+            router_logits: retain_router_logits,
+            auxiliary_loss: false,
+        };
+        self.run(input, requested, &mut Hooks::new())
+            .map(Qwen3MoeBackboneOutput::new)
     }
 
     /// Evaluates the backbone while capturing or replacing selected activations.
     ///
     /// Hooks are validated against [`Self::activation_points`] before the
     /// model runs; replacements affect every later block and stay in the
-    /// autodiff graph. Router-logit edits change expert selection.
+    /// autodiff graph. Router-logit edits change expert selection. With a token mask,
+    /// padded entries of every point that an action reads are zero and stay zero.
     pub fn forward_with_hooks(
         &self,
         input: &CausalLmInput<B>,
@@ -509,32 +375,49 @@ impl<B: Backend> Qwen3MoeModel<B> {
         retain_router_logits: bool,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<Qwen3MoeBackboneOutput<B>> {
-        hooks.run(self.activation_points(), |hooks| {
-            self.forward_inner(
-                input,
-                retain_hidden_states,
-                retain_router_logits,
-                Some(hooks),
-            )
+        let validity = self.padding_validity(input.token_mask.as_ref(), hooks)?;
+        let requested = Requested {
+            hidden_states: retain_hidden_states,
+            router_logits: retain_router_logits,
+            auxiliary_loss: false,
+        };
+        hooks.run_with_validity(self.activation_points(), validity, |hooks| {
+            self.run(input, requested, hooks)
+                .map(Qwen3MoeBackboneOutput::new)
         })
+    }
+
+    /// Borrows the parts that the shared passes run.
+    const fn stack(&self) -> RoutedStack<'_, B, Qwen3MoeDecoderLayer<B>> {
+        RoutedStack {
+            embedding: &self.embed_tokens,
+            layers: self.layers.as_slice(),
+            norm: &self.norm,
+        }
+    }
+
+    /// Declares the padding of the points that an action reads.
+    fn padding_validity(
+        &self,
+        mask: Option<&TokenMask<B>>,
+        hooks: &Hooks<'_, B>,
+    ) -> Result<Vec<PointValidity<B>>> {
+        let device = self.embed_tokens.weight.lazy_device();
+        padding_validity(|| self.activation_points(), mask, &device, hooks)
     }
 
     /// Lists every supported activation point in execution order.
     ///
-    /// Each block exposes its residual, attention input/output, Q/K after
-    /// rotary embedding, native-head V, and head context (scores and pattern
-    /// only under [`AttentionPrecisionMode::EagerFp32Softmax`]), the MLP input
-    /// and output, and residual after the block. Sparse blocks add the points of
-    /// [`SparseMoe::activation_points`]: the router's scores, the experts it
-    /// chooses, their weights, neurons, and outputs. Dense blocks add the gate
-    /// pre-activation and activation.
+    /// Each block exposes its residual stream before, between, and after its branches;
+    /// each norm's divisor and result; what every attention head reads, its queries and
+    /// keys after rotary embedding, its scores, pattern, context, and output; and the
+    /// input and output of the feed-forward network. Sparse blocks add the points of
+    /// [`SparseMoe::activation_points`]: the router's scores, the experts it chooses,
+    /// their weights, neurons, and outputs. Dense blocks add those of
+    /// [`GatedFeedForward::activation_points`]. Every entry states the extents that the
+    /// model fixes.
     pub fn activation_points(&self) -> Vec<PointInfo> {
-        let mut points = vec![Stack::Decoder.embedding().info()];
-        for (index, layer) in self.layers.iter().enumerate() {
-            points.extend(layer.activation_points(Layer::decoder(index)));
-        }
-        points.push(Stack::Decoder.final_norm().info());
-        points
+        self.stack().activation_points()
     }
 
     /// Embeds tokens and resolves positions and padding once, before block zero.
@@ -552,7 +435,9 @@ impl<B: Backend> Qwen3MoeModel<B> {
         input: &CausalLmInput<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.embedding().info()], |hooks| {
+        let points = vec![self.stack().embedding_point()];
+        let device = self.embed_tokens.weight.lazy_device();
+        run_padded(points, input.token_mask.clone(), &device, hooks, |hooks| {
             let mut state = self.embed(input)?;
             state.hidden = hooks.apply(Stack::Decoder.embedding(), state.hidden)?;
             Ok(state)
@@ -561,11 +446,11 @@ impl<B: Backend> Qwen3MoeModel<B> {
 
     /// Runs exactly `range`, retaining positions and padding for a later resume.
     ///
-    /// Attention accepts the context's connectivity policies; sliding-window
-    /// layers combine them with their window. Router diagnostics are not
+    /// An attention policy in the state's context takes the place of causality and of the
+    /// sliding window in its block; padding stays hidden. Router diagnostics are not
     /// returned by staged execution.
     pub fn run_layers(&self, state: HiddenState<B>, range: Range<usize>) -> Result<HiddenState<B>> {
-        self.run_layers_inner(state, range, None)
+        self.run_layers_inner(state, range, &mut Hooks::new())
     }
 
     /// Runs a block range with actions addressed by their original layer indices.
@@ -578,15 +463,40 @@ impl<B: Backend> Qwen3MoeModel<B> {
         let points = range
             .clone()
             .filter(|&index| index < self.layers.len())
-            .flat_map(|index| self.layers[index].activation_points(Layer::decoder(index)))
+            .flat_map(|index| self.layers[index].points(index))
             .collect();
-        hooks.run(points, |hooks| {
-            self.run_layers_inner(state, range, Some(hooks))
+        let device = self.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.run_layers_inner(state, range, hooks)
         })
     }
 
     /// Applies the final norm exactly once at an explicit boundary.
-    pub fn normalize(&self, mut state: HiddenState<B>) -> Result<HiddenState<B>> {
+    pub fn normalize(&self, state: HiddenState<B>) -> Result<HiddenState<B>> {
+        self.normalize_inner(state, &mut Hooks::new())
+    }
+
+    /// Applies the final norm once, in a scope of its divisor and its result.
+    pub fn normalize_with_hooks(
+        &self,
+        state: HiddenState<B>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<HiddenState<B>> {
+        let points = self.stack().final_points().to_vec();
+        let device = self.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.normalize_inner(state, hooks)
+        })
+    }
+
+    /// Validates a staged state and applies the final norm, emitting its points.
+    fn normalize_inner(
+        &self,
+        mut state: HiddenState<B>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<HiddenState<B>> {
         state.validate(self.config.hidden_size)?;
         if state.normalized || state.next_layer > self.layers.len() {
             return Err(Error::configuration(
@@ -595,22 +505,9 @@ impl<B: Backend> Qwen3MoeModel<B> {
             ));
         }
         self.ensure_activation_contract("qwen3_moe.execution.hidden", &state.hidden)?;
-        state.hidden = self.norm.forward(state.hidden);
+        state.hidden = self.stack().normalize(state.hidden, hooks)?;
         state.normalized = true;
         Ok(state)
-    }
-
-    /// Applies the final norm with a scoped final-norm capture or edit.
-    pub fn normalize_with_hooks(
-        &self,
-        state: HiddenState<B>,
-        hooks: &mut Hooks<'_, B>,
-    ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.final_norm().info()], |hooks| {
-            let mut state = self.normalize(state)?;
-            state.hidden = hooks.apply(Stack::Decoder.final_norm(), state.hidden)?;
-            Ok(state)
-        })
     }
 
     /// Requires a latent on the parameters' device in the embedding dtype.
@@ -636,7 +533,7 @@ impl<B: Backend> Qwen3MoeModel<B> {
         &self,
         mut state: HiddenState<B>,
         range: Range<usize>,
-        mut hooks: Option<&mut Hooks<'_, B>>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
         state.validate(self.config.hidden_size)?;
         state.validate_range(range.clone(), self.layers.len())?;
@@ -682,9 +579,15 @@ impl<B: Backend> Qwen3MoeModel<B> {
                 ));
             }
         }
-        let mut policies = Vec::with_capacity(range.len());
+        let mut policies = vec![None; range.start];
         for index in range.clone() {
-            let policy = state.context.attention_for(Layer::decoder(index), true);
+            let context = &state.context;
+            let policy = latest_override(&context.layer_attention, Layer::decoder(index))
+                .or_else(|| context.attention.clone());
+            let Some(policy) = policy else {
+                policies.push(None);
+                continue;
+            };
             let heads = self.layers[index].self_attn.query_heads;
             policy.validate([batch, heads, sequence, sequence], &state.hidden.device())?;
             if let Some(bias) = &policy.bias
@@ -696,88 +599,57 @@ impl<B: Backend> Qwen3MoeModel<B> {
                     bias.dtype()
                 )));
             }
-            policies.push(policy);
+            policies.push(Some(policy));
         }
-        let tables = PositionTables::new(
-            self.rope,
-            &state.context.positions,
-            state.context.token_mask.as_ref(),
+        let angles = self.rotary_tables(
+            state.context.positions.clone(),
             state.context.evaluated_context,
-            state.hidden.dtype(),
-            range
-                .clone()
-                .map(|index| self.config.layer_sliding_window(index)),
         )?;
-        for (index, policy) in range.clone().zip(&policies) {
-            let inputs = tables.block(self.config.layer_sliding_window(index));
-            (state.hidden, _) = self.layers[index].forward_inner(
-                state.hidden,
-                &inputs,
-                index,
-                hooks.as_deref_mut(),
-                Some(policy),
-            )?;
+        let tokens = state.context.token_mask.as_ref();
+        let window = self.config.layer_sliding_window(range.start);
+        let mut keys = SequenceKeys::new(angles, window, tokens, [batch, sequence], policies)?;
+        for index in range.clone() {
+            (state.hidden, _) = self.layers[index].run(state.hidden, index, &mut keys, hooks)?;
         }
         state.next_layer = range.end;
         Ok(state)
     }
 
-    /// Shared stateless execution with optional hooks and requested diagnostics.
-    fn forward_inner(
+    /// Returns the activation dtype, which is the embedding table's dtype.
+    fn activation_dtype(&self) -> DType {
+        self.embed_tokens.weight.val().dtype()
+    }
+
+    /// Builds the rotary tables of one call in the activation dtype.
+    ///
+    /// Frequencies are evaluated once on the host for `evaluated_context`, angles once on
+    /// the device in F32, and the tables rounded once; every block then shares them.
+    fn rotary_tables(
+        &self,
+        positions: Tensor<B, 2, Int>,
+        evaluated_context: usize,
+    ) -> Result<RotaryAngles<B>> {
+        let frequencies = RotaryFrequencies::new(self.rope, evaluated_context)?;
+        Ok(rotary_angles_from_frequencies(&frequencies, positions)?
+            .to_dtype(self.activation_dtype()))
+    }
+
+    /// Runs a complete pass over the input's own tokens inside the caller's hook scope.
+    fn run(
         &self,
         input: &CausalLmInput<B>,
-        retain_hidden_states: bool,
-        retain_router_logits: bool,
-        mut hooks: Option<&mut Hooks<'_, B>>,
-    ) -> Result<Qwen3MoeBackboneOutput<B>> {
+        requested: Requested,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(Tensor<B, 3>, Diagnostics<B>)> {
         let validated = self.validate_public_input(input)?;
         let positions = validated.require_positions(INPUT_NAMES.position_ids)?;
-        let mut hidden = self.embed_tokens.forward(input.token_ids.clone());
-        if let Some(hooks) = hooks.as_deref_mut() {
-            hidden = hooks.apply(Stack::Decoder.embedding(), hidden)?;
-        }
-        let mut hidden_states = Vec::with_capacity(if retain_hidden_states {
-            self.layers.len() + 2
-        } else {
-            0
-        });
-        if retain_hidden_states {
-            hidden_states.push(hidden.clone());
-        }
-        // One rotary table and one exclusion plane per distinct window serve every block.
-        let tables = PositionTables::new(
-            self.rope,
-            &positions,
-            input.token_mask.as_ref(),
-            validated.evaluated_context,
-            hidden.dtype(),
-            (0..self.layers.len()).map(|index| self.config.layer_sliding_window(index)),
-        )?;
-        let mut router_logits = Vec::new();
-        for (index, layer) in self.layers.iter().enumerate() {
-            let inputs = tables.block(self.config.layer_sliding_window(index));
-            let (next, logits) =
-                layer.forward_inner(hidden, &inputs, index, hooks.as_deref_mut(), None)?;
-            hidden = next;
-            if retain_hidden_states {
-                hidden_states.push(hidden.clone());
-            }
-            if retain_router_logits && let Some(logits) = logits {
-                router_logits.push(logits);
-            }
-        }
-        hidden = self.norm.forward(hidden);
-        if let Some(hooks) = hooks {
-            hidden = hooks.apply(Stack::Decoder.final_norm(), hidden)?;
-        }
-        if retain_hidden_states {
-            hidden_states.push(hidden.clone());
-        }
-        Ok(Qwen3MoeBackboneOutput {
-            hidden,
-            hidden_states,
-            router_logits,
-        })
+        let angles = self.rotary_tables(positions, validated.evaluated_context)?;
+        let window = self.config.layer_sliding_window(0);
+        let columns = input.token_ids.dims();
+        let tokens = input.token_mask.as_ref();
+        let mut keys = SequenceKeys::new(angles, window, tokens, columns, Vec::new())?;
+        self.stack()
+            .run(input.token_ids.clone(), &mut keys, requested, hooks)
     }
 }
 
@@ -810,23 +682,27 @@ impl<B: Backend> Qwen3MoeForCausalLm<B> {
     }
 
     /// Evaluates differentiable stateless inference or training math.
+    ///
+    /// `options.attentions` captures every block's attention pattern, which materializes
+    /// the attention matrices.
     pub fn forward(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        reject_attention_capture(options)?;
-        let backbone = self.model.forward(
-            &input,
-            options.hidden_states,
-            self.retains_router_logits(options),
-        )?;
-        self.finish_forward(input, options, backbone)
+        if options.attentions {
+            let patterns = attention_patterns(self.model.layers.len());
+            return with_attention_patterns(patterns, options, |options, hooks| {
+                self.forward_with_hooks(input, options, hooks)
+            });
+        }
+        self.run(input, options, &mut Hooks::new())
     }
 
-    /// Lists the stateless activation points available for experimentation.
+    /// Lists the activation points available for experimentation.
     ///
-    /// See [`Qwen3MoeModel::activation_points`].
+    /// Complete and cached passes emit the same ones. See
+    /// [`Qwen3MoeModel::activation_points`].
     pub fn activation_points(&self) -> Vec<PointInfo> {
         self.model.activation_points()
     }
@@ -834,68 +710,54 @@ impl<B: Backend> Qwen3MoeForCausalLm<B> {
     /// Captures or transforms selected tensors during a stateless forward pass.
     ///
     /// Replacements affect the returned logits, diagnostics, and auxiliary
-    /// loss. Cached decoding does not invoke hooks. Unknown points fail
-    /// before model evaluation.
+    /// loss. Unknown points fail before model evaluation. With a token mask, padded
+    /// entries of every point that an action reads are zero and stay zero. For cached
+    /// passes see [`HookedCausalLanguageModel`](crate::architecture::HookedCausalLanguageModel).
     pub fn forward_with_hooks(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        hooks.run(self.activation_points(), |hooks| {
-            reject_attention_capture(options)?;
-            let backbone = self.model.forward_inner(
-                &input,
-                options.hidden_states,
-                self.retains_router_logits(options),
-                Some(hooks),
-            )?;
-            self.finish_forward(input, options, backbone)
+        let validity = self
+            .model
+            .padding_validity(input.token_mask.as_ref(), hooks)?;
+        hooks.run_with_validity(self.activation_points(), validity, |hooks| {
+            reject_nested_attentions(options)?;
+            self.run(input, options, hooks)
         })
     }
 
-    /// Whether a call needs raw router logits, for diagnostics or the auxiliary loss.
-    fn retains_router_logits(&self, options: &ForwardOptions) -> bool {
-        options.router_logits || options.auxiliary_losses || self.config().output_router_logits
-    }
-
-    /// Projects the requested positions and assembles diagnostics and the auxiliary loss.
-    fn finish_forward(
+    /// Runs the stateless pass inside the caller's hook scope.
+    fn run(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
-        backbone: Qwen3MoeBackboneOutput<B>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        let load_balancing_loss = options
-            .auxiliary_losses
-            .then(|| {
-                qwen3_moe_load_balancing_loss(
-                    &backbone.router_logits,
-                    self.config().num_experts_per_tok,
-                    input.token_mask.as_ref(),
-                )
-            })
-            .transpose()?;
-        let routers = if options.router_logits || self.config().output_router_logits {
-            backbone
-                .router_logits
-                .into_iter()
-                .map(router_diagnostics)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let hidden = backbone.hidden;
-        let selected = select_hidden(hidden.clone(), input.token_mask.as_ref(), &options.logits)?;
-        let logits = self.project_logits(selected)?;
-        Ok(CausalLmOutput {
-            logits,
-            final_hidden_state: options.hidden_states.then_some(hidden),
-            hidden_states: backbone.hidden_states,
-            attentions: Vec::new(),
-            routers,
-            load_balancing_loss,
+        let requested = self.requested(options);
+        let (hidden, kept) = self.model.run(&input, requested, hooks)?;
+        let tokens = input.token_mask.as_ref();
+        let logits = self.project_logits(select_hidden(hidden, tokens, &options.logits)?)?;
+        kept.into_output(logits, requested, |routers| {
+            self.auxiliary_loss(routers, tokens)
         })
+    }
+
+    /// Reads what a call returns beside its logits.
+    const fn requested(&self, options: &ForwardOptions) -> Requested {
+        Requested::new(options, self.model.config.output_router_logits)
+    }
+
+    /// Computes the load-balancing loss over the `routers` that ran.
+    ///
+    /// Their `[batch, token, expert]` scores align with `tokens`, which excludes padding.
+    fn auxiliary_loss(
+        &self,
+        routers: &[Tensor<B, 3>],
+        tokens: Option<&TokenMask<B>>,
+    ) -> Result<Tensor<B, 1>> {
+        qwen3_moe_load_balancing_loss(routers, self.config().num_experts_per_tok, tokens)
     }
 
     /// Returns the validated checkpoint configuration.
@@ -910,26 +772,20 @@ impl<B: Backend> Qwen3MoeForCausalLm<B> {
     }
 }
 
-/// Rejects attention-probability capture, which the fused attention path does not expose.
-fn reject_attention_capture(options: &ForwardOptions) -> Result<()> {
-    if options.attentions {
-        return Err(Error::BackendCapability(
-            "Qwen3 MoE attention-probability capture is not yet exposed by Burn's fused path"
-                .into(),
-        ));
-    }
-    Ok(())
-}
-
 impl<B: Backend> HookedModel<B> for Qwen3MoeForCausalLm<B> {
     /// Complete causal-LM input.
     type Input = CausalLmInput<B>;
     /// Logits and requested diagnostics.
     type Output = CausalLmOutput<B>;
 
-    /// Lists the stateless activation points in emission order.
+    /// Lists the activation points in emission order.
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(Qwen3MoeForCausalLm::activation_points(self))
+    }
+
+    /// Lists every block and its attention and feed-forward branches.
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(decoder_components(self.model.layers.len()))
     }
 
     /// Runs the stateless forward with hooks; see [`Qwen3MoeForCausalLm::forward_with_hooks`].
@@ -1154,17 +1010,6 @@ pub fn qwen3_moe_load_balancing_loss<B: Backend>(
         selected_experts,
         stacked_mask.as_ref(),
     )
-}
-
-/// Preserves Qwen's raw pre-softmax router projection for diagnostics.
-fn router_diagnostics<B: Backend>(logits: Tensor<B, 3>) -> RouterDiagnostics<B> {
-    RouterDiagnostics {
-        logits: Some(logits),
-        // The pinned objective spans every sparse layer and is returned on the
-        // enclosing CausalLmOutput instead of being duplicated per layer.
-        load_balancing_loss: None,
-        z_loss: None,
-    }
 }
 
 #[cfg(test)]

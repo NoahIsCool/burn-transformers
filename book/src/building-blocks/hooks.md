@@ -102,8 +102,8 @@ hooks.edit(block.mlp_output(), |x| x.clone() + adapter.forward(x));
 # }
 ```
 
-`mlp_neurons()` exists in the Llama family, Gemma, and models built from a spec
-([Finer points](./points.md#finer-points)). Elsewhere, `mlp_activation()` is the neuron if the
+`mlp_neurons()` exists in all models except Muse Glimmer, T5, GPT-2, and GPT-NeoX
+([Finer points](./points.md#finer-points)). In these, `mlp_activation()` is the neuron if the
 feed-forward layer has no gate, as in GPT-2. In a gated layer it is only the gate.
 
 The last recipe borrows `adapter`. If you want to train it, keep the adapter and
@@ -137,8 +137,8 @@ A closure that owns what it uses needs no lifetime. Write `move` in front of it.
 
 An edit of the residual stream reaches everything that comes later. To find out which part
 responds to it, change what a single head reads, and keep everything else as it was. This is
-the basic step of *path patching*. It works in the Llama family, Gemma, and models built from a
-spec, but not in blocks with latent or differential attention or a recurrent layer:
+the basic step of *path patching*. It works in every attention layer of the models with
+[finer points](./points.md#finer-points), but not in recurrent layers:
 
 ```rust
 # use burn::tensor::{Tensor, backend::Backend};
@@ -296,10 +296,10 @@ head results; capture those you need one by one. For a large model, capture less
   overwrites its captures.
 - **Mistakes are errors.** An unknown point fails before the model runs, and a
   selection outside the tensor fails during the run with the point's name.
-- **Hooks work while text is generated, too.** Checkpoints of the Llama family and Gemma
-  take them in [`generate_causal_with_hooks`](./generation.md#generate-with-hooks). For
-  other models, [rerun the whole text](./generation.md#rerun-the-whole-text) for each new
-  token. That includes every model with expert or recurrent layers.
+- **Hooks work while text is generated, too.** Every checkpoint that `AutoCausalLm` loads
+  takes them in [`generate_causal_with_hooks`](./generation.md#generate-with-hooks), except
+  Muse Glimmer. For other models, [rerun the whole text](./generation.md#rerun-the-whole-text)
+  for each new token.
 - **Causality is preserved.** After you edit a pattern, blocked entries are
   cleared again. To show a token its future, change the
   [attention policy](./attention.md#changing-who-may-attend).

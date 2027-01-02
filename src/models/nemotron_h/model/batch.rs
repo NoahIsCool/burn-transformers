@@ -16,7 +16,13 @@ use std::cell::OnceCell;
 
 use burn::tensor::{BasicOps, Bool, Int, Tensor, TensorData, TensorKind, backend::Backend};
 
-use crate::{Error, Result, models::shared::index_tensor};
+use crate::{
+    Error, Result,
+    intervention::PassLayout,
+    layout,
+    models::{qwen3_5::plan::slot_columns, shared::index_tensor},
+    moe::hooks::PackedTokens,
+};
 
 use super::plan::{CompactPlan, plan_compaction, query_positions};
 
@@ -85,6 +91,24 @@ impl<B: Backend> CompactBatch<B> {
         &self.plan.counts
     }
 
+    /// Describes the pass to the hook engine, which addresses the caller's columns.
+    ///
+    /// `columns` are those that [`Self::new`] received, and `lengths` the tokens that every
+    /// row holds before the pass.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`PassLayout::compacted`], which a planned batch never
+    /// causes: its columns increase within every row.
+    pub(super) fn pass_layout(
+        &self,
+        columns: &[Vec<usize>],
+        lengths: &[usize],
+    ) -> Result<PassLayout<B>> {
+        let slots = slot_columns(columns, self.plan.width).concat();
+        PassLayout::compacted(self.plan.sequence, slots, lengths, &self.device)
+    }
+
     /// Compacts rectangular token IDs `[B, S]` into `[B, N]`; padded slots hold token zero.
     ///
     /// Padding columns of the input may hold arbitrary sentinels, so padded
@@ -136,9 +160,9 @@ impl<B: Backend> CompactBatch<B> {
         }
         let rows = self.plan.batch() * self.plan.width;
         let index = self.index(&self.scatter, &self.plan.scatter, "scatter")?;
-        Ok(with_zero_row(compact.reshape([rows, width]))
-            .select(0, index)
-            .reshape([self.plan.batch(), self.plan.sequence, width]))
+        let values = with_zero_row(compact.reshape([rows, width])).select(0, index);
+        let shape = [self.plan.batch(), self.plan.sequence, width];
+        Ok(layout::reshape(values, shape))
     }
 
     /// Packs the valid tokens of compact `[B, N, D]` values into `[T, D]`.
@@ -178,10 +202,13 @@ impl<B: Backend> CompactBatch<B> {
         }
         let shape = [self.plan.batch(), self.plan.width, width];
         if self.plan.is_dense() {
-            return Ok(packed.reshape(shape));
+            return Ok(layout::reshape(packed, shape));
         }
         let index = self.index(&self.unpack, &self.plan.unpack, "unpack")?;
-        Ok(with_zero_row(packed).select(0, index).reshape(shape))
+        Ok(layout::reshape(
+            with_zero_row(packed).select(0, index),
+            shape,
+        ))
     }
 
     /// Selects each row's last valid compact token as `[B, 1, D]`; inactive rows are zero.
@@ -203,11 +230,9 @@ impl<B: Backend> CompactBatch<B> {
             &self.device,
             "nemotron_h.compact_batch.last",
         )?;
-        Ok(
-            with_zero_row(compact.reshape([rows * self.plan.width, width]))
-                .select(0, index)
-                .reshape([rows, 1, width]),
-        )
+        let values =
+            with_zero_row(compact.reshape([rows * self.plan.width, width])).select(0, index);
+        Ok(layout::reshape(values, [rows, 1, width]))
     }
 
     /// Absolute query positions `[B, N]` of every compact slot after `baselines`.
@@ -261,6 +286,24 @@ impl<B: Backend> CompactBatch<B> {
         }
         let index = index_tensor(indices, &self.device, name)?;
         Ok(cell.get_or_init(|| index).clone())
+    }
+}
+
+/// The packed tokens that sparse blocks evaluate, for hooks that look into them.
+impl<B: Backend> PackedTokens<B> for CompactBatch<B> {
+    /// Returns `[B, N]`.
+    fn columns(&self) -> [usize; 2] {
+        [self.plan.batch(), self.plan.width]
+    }
+
+    /// Restores packed values, see [`Self::unpack`].
+    fn to_columns(&self, rows: Tensor<B, 2>) -> Result<Tensor<B, 3>> {
+        self.unpack(rows)
+    }
+
+    /// Packs compact values, see [`Self::pack`].
+    fn to_rows(&self, columns: Tensor<B, 3>) -> Result<Tensor<B, 2>> {
+        self.pack(columns)
     }
 }
 

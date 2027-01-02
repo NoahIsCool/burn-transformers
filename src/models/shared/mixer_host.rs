@@ -10,7 +10,7 @@
 //!
 //! | what | against |
 //! | --- | --- |
-//! | the catalog of the mixer | the order of the equations |
+//! | the catalog of the mixer | the order of the equations, with every size the mixer fixes |
 //! | output of a call with all captures | every bit of a call without hooks |
 //! | every point and the output at every token | the equations |
 //! | the same with one point changed at one token, for every point | the equations with the same change |
@@ -28,7 +28,7 @@ use burn::{
 use super::test_support::{TestBackend, deterministic_parameters};
 use crate::{
     delta_net::{GatedDeltaNet, GatedDeltaNetConfig},
-    intervention::{Hooks, Point, PointInfo},
+    intervention::{Axis, Hooks, Point, PointInfo},
     mamba2::{Mamba2, Mamba2Config, Mamba2Mode},
     moe::host::{Host, HostLinear, assert_close, wide},
 };
@@ -612,6 +612,15 @@ impl Call<'_> {
         for row in &self.rows {
             let names = self.points.iter().map(|point| short(&point.name));
             assert_eq!(names.collect::<Vec<_>>(), row.mixer.names());
+        }
+        for point in &self.points {
+            // The engine compares the stated sizes with every tensor it sees.
+            let input = [Axis::Batch, Axis::Token];
+            let fixed = point.axes.iter().filter(|axis| !input.contains(axis));
+            for &axis in fixed {
+                let context = format!("{} states no size along {axis:?}", point.name);
+                assert!(point.size(axis).is_some(), "{context}");
+            }
         }
         let (seen, output) = self.observe(None);
         assert_eq!(output, self.plain, "captures changed the output");

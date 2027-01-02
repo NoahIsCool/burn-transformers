@@ -5,7 +5,7 @@ use burn::{
     tensor::{Bool, Int, Tensor, TensorData, Tolerance},
 };
 
-use super::super::tests_support;
+use super::super::tests_support::{self, Design};
 use super::*;
 #[cfg(feature = "autodiff")]
 use crate::models::shared::expert_conformance::assert_expert_gradients_conform;
@@ -14,12 +14,17 @@ use crate::{
     architecture::TokenMask,
     cache::CacheConfig,
     dictionary::{BlockLayouts, MlpForm},
+    intervention::Axis,
     models::{
         deepseek_v2::DeepseekV2Config,
         shared::{
             expert_conformance::{assert_deep_experts_conform, assert_experts_conform, padded},
+            hook_conformance::{HookCase, assert_policies_conform, assert_stages_conform},
             recurrence_conformance::texts,
-            test_support::checkpoint_in_f32,
+            test_support::{
+                assert_edit_failures_propagate, assert_staged_edit_failures_propagate,
+                checkpoint_in_f32,
+            },
         },
     },
     moe::host::{HostGroups, HostRouter, HostScoring, SparseLayer},
@@ -49,6 +54,17 @@ fn input() -> CausalLmInput<TestBackend> {
     }
 }
 
+/// Keeps the seven columns of [`input`] that hold a token, `[token, channel]`.
+///
+/// A complete pass reads zero at padding where an action reads a point, and what a model
+/// computes for padding otherwise.
+fn at_tokens(states: Tensor<TestBackend, 3>) -> TensorData {
+    let channels = states.dims()[2];
+    let states = states.reshape([8, channels]);
+    let [first, second] = [0..4, 5..8].map(|tokens| states.clone().slice([tokens]));
+    Tensor::cat(vec![first, second], 0).into_data()
+}
+
 /// Requests every logit.
 fn all_logits() -> ForwardOptions {
     ForwardOptions {
@@ -57,35 +73,109 @@ fn all_logits() -> ForwardOptions {
     }
 }
 
-/// The catalog names each block's MLA, router, and branch points in emission order.
+/// Channels of a point, or `None` for an attention matrix.
+type Channels = Option<usize>;
+
+/// Points of latent attention with their channels, for heads that read 7 matched channels
+/// and 4 of a value, as in [`tests_support::reference_v3_config`].
+const ATTENTION: [(&str, Channels); 12] = [
+    ("query_input", Some(8)),
+    ("key_input", Some(8)),
+    ("value_input", Some(8)),
+    ("query_latent", Some(6)),
+    ("kv_latent", Some(5)),
+    ("query", Some(7)),
+    ("key", Some(7)),
+    ("value", Some(4)),
+    ("scores", None),
+    ("pattern", None),
+    ("head_context", Some(4)),
+    ("head_output", Some(8)),
+];
+
+/// The catalog lists each point of every block in emission order, with its extents.
 #[test]
 fn activation_points_cover_every_block_in_emission_order() {
-    let model = model();
-    let names = model
-        .activation_points()
-        .into_iter()
-        .map(|point| point.name)
+    let dense = [
+        ("mlp.pre_activation", Some(12)),
+        ("mlp.activation", Some(12)),
+        ("mlp.content", Some(12)),
+        ("mlp.neurons", Some(12)),
+    ];
+    let sparse = [
+        ("mlp.router_logits", None),
+        ("mlp.expert_ids", None),
+        ("mlp.router_weights", None),
+        ("mlp.expert_neurons", Some(6)),
+        ("mlp.expert_outputs", Some(8)),
+        ("mlp.routed_output", Some(8)),
+        ("mlp.shared_output", Some(8)),
+    ];
+    let mut expected = vec![("decoder.embedding".to_owned(), Some(8))];
+    for (index, mlp) in [&dense[..], &sparse[..]].into_iter().enumerate() {
+        let mut add = |name: &str, channels| {
+            expected.push((format!("decoder.layers.{index}.{name}"), channels));
+        };
+        add("residual.pre", Some(8));
+        add("attention_norm.scale", Some(1));
+        add("attention.input", Some(8));
+        for (name, channels) in ATTENTION {
+            add(&format!("attention.{name}"), channels);
+        }
+        add("attention.output", Some(8));
+        add("residual.mid", Some(8));
+        add("mlp_norm.scale", Some(1));
+        add("mlp.input", Some(8));
+        for &(name, channels) in mlp {
+            add(name, channels);
+        }
+        add("mlp.output", Some(8));
+        add("residual.post", Some(8));
+    }
+    expected.push(("decoder.final_norm_scale".to_owned(), Some(1)));
+    expected.push(("decoder.final_norm".to_owned(), Some(8)));
+    let points = model().activation_points();
+    let listed = points
+        .iter()
+        .map(|point| (point.name.clone(), point.size(Axis::Channel)))
         .collect::<Vec<_>>();
-    assert_eq!(names.first().unwrap(), "decoder.embedding");
-    assert_eq!(names.last().unwrap(), "decoder.final_norm");
-    let sparse = names
-        .iter()
-        .position(|name| name == "decoder.layers.1.mlp.router_logits")
-        .unwrap();
-    assert_eq!(names[sparse + 5], "decoder.layers.1.mlp.routed_output");
-    assert_eq!(names[sparse + 6], "decoder.layers.1.mlp.shared_output");
-    assert!(names.contains(&"decoder.layers.0.mlp.pre_activation".to_owned()));
-    assert!(!names.contains(&"decoder.layers.1.mlp.pre_activation".to_owned()));
-    let latent = names
-        .iter()
-        .position(|name| name.ends_with("layers.0.attention.query_latent"))
-        .expect("q-LoRA exposes its latent");
-    assert!(names[latent + 1].ends_with("layers.0.attention.kv_latent"));
-    // Every name is unique, so each point is addressable.
-    let mut sorted = names.clone();
-    sorted.sort();
-    sorted.dedup();
-    assert_eq!(sorted.len(), names.len());
+    assert_eq!(listed, expected);
+    for point in &points {
+        let with_heads = point.axes.contains(&Axis::Head);
+        assert_eq!(
+            point.size(Axis::Head),
+            with_heads.then_some(2),
+            "{}",
+            point.name
+        );
+        for (axis, extent) in [(Axis::EXPERT, 8), (Axis::EXPERT_SLOT, 3)] {
+            let expected = point.axes.contains(&axis).then_some(extent);
+            assert_eq!(point.size(axis), expected, "{}", point.name);
+        }
+    }
+}
+
+/// Without a bottleneck of the queries there is no latent of them.
+#[test]
+fn direct_queries_have_no_latent() {
+    let config = tests_support::reference_v2_config();
+    let model = tests_support::reference_model::<TestBackend>(config, &Default::default());
+    let has = |name: &str| {
+        let points = model.activation_points();
+        points.iter().any(|point| point.name.ends_with(name))
+    };
+    assert!(has(".attention.kv_latent"));
+    assert!(!has(".attention.query_latent"));
+}
+
+/// Every block, its attention, and its feed-forward network can be replaced.
+#[test]
+fn components_name_every_block_and_both_branches() {
+    let components = HookedModel::components(&model()).unwrap();
+    let expected = [0, 1]
+        .map(Layer::decoder)
+        .map(|layer| [layer.block(), layer.attention(), layer.mlp()]);
+    assert_eq!(components, expected.concat());
 }
 
 /// Without experts every block has the points and the layout of a dense block, and no router output.
@@ -166,27 +256,18 @@ fn identity_hooks_reproduce_the_unhooked_forward() {
         .forward_with_hooks(input(), &all_logits(), &mut hooks)
         .unwrap()
         .logits;
-    actual
-        .into_data()
-        .assert_approx_eq::<f32>(&expected.into_data(), Tolerance::absolute(1e-6));
+    at_tokens(actual)
+        .assert_approx_eq::<f32>(&at_tokens(expected.clone()), Tolerance::absolute(1e-6));
     for capture in &captures {
         let activation = hooks.get_dynamic(capture).unwrap();
         assert_eq!(activation.shape.len(), capture.point().rank());
     }
-    // Hooks with no actions keep the bounded path and are bit-identical.
-    let mut empty = Hooks::new();
+    // Hooks without actions keep the bounded path, and every bit, at padding too.
     let quiet = model
-        .forward_with_hooks(input(), &all_logits(), &mut empty)
+        .forward_with_hooks(input(), &all_logits(), &mut Hooks::new())
         .unwrap()
         .logits;
-    quiet.into_data().assert_approx_eq::<f32>(
-        &model
-            .forward(input(), &all_logits())
-            .unwrap()
-            .logits
-            .into_data(),
-        Tolerance::absolute(0.0),
-    );
+    assert_eq!(quiet.into_data(), expected.into_data());
 }
 
 /// Describes a block to the host oracle if it has experts.
@@ -341,23 +422,67 @@ fn kv_latent_ablation_reaches_the_logits() {
     assert!((ablated - baseline).abs().max().into_scalar() > 1e-4);
 }
 
-/// Probabilities and attention-internal points are mutually exclusive.
+/// A hooked pass captures the patterns itself, whatever else its hooks do.
 #[test]
-fn probabilities_with_internal_points_are_rejected() {
-    let model = model();
-    let mut hooks = Hooks::new();
-    let _pattern = hooks.capture(Layer::decoder(0).self_attention().pattern());
-    let error = model
-        .forward_with_hooks(
-            input(),
-            &ForwardOptions {
-                attentions: true,
-                ..ForwardOptions::default()
-            },
-            &mut hooks,
-        )
-        .unwrap_err();
+fn probabilities_inside_a_hooked_pass_are_rejected() {
+    let options = ForwardOptions {
+        attentions: true,
+        ..ForwardOptions::default()
+    };
+    let result = model().forward_with_hooks(input(), &options, &mut Hooks::new());
+    let error = result.unwrap_err();
     assert!(matches!(error, Error::BackendCapability(message) if message.contains("pattern")));
+}
+
+/// Attention probabilities are the captured patterns, and leave the logits as they are.
+#[test]
+fn attention_outputs_equal_the_captured_patterns() {
+    let model = model();
+    let options = ForwardOptions {
+        attentions: true,
+        ..all_logits()
+    };
+    let output = model.forward(input(), &options).unwrap();
+    let mut hooks = Hooks::new();
+    let patterns =
+        [0, 1].map(|index| hooks.capture(Layer::decoder(index).self_attention().pattern()));
+    let hooked = model
+        .forward_with_hooks(input(), &all_logits(), &mut hooks)
+        .unwrap();
+    assert_eq!(output.logits.into_data(), hooked.logits.into_data());
+    assert_eq!(output.attentions.len(), patterns.len());
+    for (attention, pattern) in output.attentions.into_iter().zip(&patterns) {
+        let expected = hooks.get(pattern).unwrap();
+        // Neither query nor key zero of the second row holds a token.
+        let padded = expected.clone().slice([1..2, 0..2, 0..1, 0..4]);
+        assert_eq!(padded.abs().max().into_scalar(), 0.0);
+        assert_eq!(attention.into_data(), expected.into_data());
+    }
+}
+
+/// A loss may depend on the attention probabilities that a pass returns.
+#[cfg(feature = "autodiff")]
+#[test]
+fn attention_outputs_stay_in_the_gradient_graph() {
+    /// Differentiable CPU backend.
+    type Ad = burn::backend::Autodiff<TestBackend>;
+    let device = Default::default();
+    let model = tests_support::reference_model::<Ad>(tests_support::reference_v3_config(), &device);
+    let options = ForwardOptions {
+        attentions: true,
+        ..ForwardOptions::default()
+    };
+    let input = CausalLmInput {
+        token_ids: Tensor::<Ad, 2, Int>::from_ints([[3, 17, 5]], &device),
+        token_mask: None,
+        position_ids: None,
+    };
+    let mut attentions = model.forward(input, &options).unwrap().attentions;
+    // A row of probabilities sums to one whatever the parameters are; its squares do not.
+    let loss = attentions.swap_remove(1).powi_scalar(2).sum();
+    let gradients = loss.backward();
+    let gradient = model.model.embed_tokens.weight.grad(&gradients).unwrap();
+    assert!(gradient.abs().max().into_scalar() > 1e-4);
 }
 
 /// Staged execution equals the fused forward, and a residual patch equals a hook edit.
@@ -407,9 +532,7 @@ fn staged_execution_matches_forward_and_supports_residual_patching() {
         .unwrap()
         .final_hidden_state
         .unwrap();
-    patched
-        .into_data()
-        .assert_approx_eq::<f32>(&hooked.into_data(), Tolerance::absolute(1e-6));
+    at_tokens(patched).assert_approx_eq::<f32>(&at_tokens(hooked), Tolerance::absolute(1e-6));
 }
 
 /// Custom policies replace causality; an explicit causal `allowed` plane changes nothing.
@@ -447,6 +570,31 @@ fn staged_attention_policies_are_honored() {
         context.layer_attention = vec![(Layer::decoder(0), AttentionPolicy::bidirectional())];
     });
     assert!((bidirectional - causal).abs().max().into_scalar() > 1e-5);
+}
+
+/// Two rows for a check of the shared contract, one with padding before and between its tokens.
+fn rows_with_holes() -> HookCase {
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(8), Some(25), None, Some(4)],
+        &[12, 5, 30, 9, 21].map(Some),
+    ];
+    HookCase::new(&rows, 5)
+}
+
+/// A policy's links and bias shape the attention of a staged layer, in both of its kernels.
+#[test]
+fn staged_policies_conform() {
+    for design in Design::ALL {
+        assert_policies_conform(&design.model(59), &rows_with_holes());
+    }
+}
+
+/// Stages show and edit every point as the complete pass does.
+#[test]
+fn stages_conform() {
+    for design in Design::ALL {
+        assert_stages_conform(&design.model(59), &rows_with_holes());
+    }
 }
 
 /// Invalid stage boundaries, foreign layers, and double normalization are rejected.
@@ -527,80 +675,15 @@ fn hooked_forward_is_differentiable() {
     assert!(model.model.embed_tokens.weight.grad(&gradients).is_some());
 }
 
-/// Message carried by the deliberately failing hook callbacks below.
-const HOOK_FAILURE: &str = "deliberate hook failure";
-
-/// Registers one edit at `point` whose callback fails with [`HOOK_FAILURE`].
-fn failing_hooks(point: &PointInfo) -> Hooks<'static, TestBackend> {
-    /// Builds the callback error returned at every point.
-    fn failure() -> Error {
-        Error::configuration("test.hook", HOOK_FAILURE)
-    }
-    let mut hooks = Hooks::new();
-    match point.rank() {
-        3 => hooks.try_edit(
-            crate::intervention::Point::<3>::custom(
-                point.name.clone(),
-                point.axes.clone().try_into().unwrap(),
-            ),
-            |_| Err(failure()),
-        ),
-        4 => hooks.try_edit(
-            crate::intervention::Point::<4>::custom(
-                point.name.clone(),
-                point.axes.clone().try_into().unwrap(),
-            ),
-            |_| Err(failure()),
-        ),
-        rank => panic!("{}: unexpected rank {rank}", point.name),
-    }
-    hooks
-}
-
-/// Asserts that a hooked call failed with the deliberate callback error, or with the reason why
-/// the point takes no edit.
-fn assert_hook_failure<T: core::fmt::Debug>(result: Result<T>, point: &PointInfo) {
-    let error = result.expect_err(&point.name);
-    let cause = if point.is_read_only() {
-        "edit mlp.router_logits instead"
-    } else {
-        HOOK_FAILURE
-    };
-    assert!(error.to_string().contains(cause), "{}: {error}", point.name);
-}
-
-/// A failing callback at any catalog point aborts the fused and staged passes with its error.
-///
-/// Every embedding, MLA-internal, router, branch, residual, and final-norm
-/// point is emitted on both paths, and the user's error is returned rather
-/// than swallowed or replaced.
+/// A failing edit at any point of the catalog aborts complete and staged passes there.
 #[test]
 fn a_failing_edit_at_any_point_aborts_with_its_error() {
     let model = model();
     let points = model.activation_points();
-    for point in &points {
-        let mut hooks = failing_hooks(point);
-        assert_hook_failure(
-            model.forward_with_hooks(input(), &all_logits(), &mut hooks),
-            point,
-        );
-    }
-    for point in &points {
-        let mut hooks = failing_hooks(point);
-        let staged = if *point == Stack::Decoder.embedding().info() {
-            model.embed_with_hooks(input(), &mut hooks).map(|_| ())
-        } else if *point == Stack::Decoder.final_norm().info() {
-            let state = model.embed(input()).unwrap();
-            let state = model.run_layers(state, 0..2).unwrap();
-            model.normalize_with_hooks(state, &mut hooks).map(|_| ())
-        } else {
-            let state = model.embed(input()).unwrap();
-            model
-                .run_layers_with_hooks(state, 0..2, &mut hooks)
-                .map(|_| ())
-        };
-        assert_hook_failure(staged, point);
-    }
+    assert_edit_failures_propagate(&points, |hooks| {
+        model.forward_with_hooks(input(), &all_logits(), hooks)
+    });
+    assert_staged_edit_failures_propagate(&model, &input(), &points);
 }
 
 /// Staged blocks reject reduced-precision latents and cross-attention sources.

@@ -247,6 +247,11 @@ impl<B: Backend> DecoderBlock<B> for GemmaDecoderLayer<B> {
         self.schedule.connectivity
     }
 
+    /// Returns the block's attention.
+    fn attention(&self) -> &GroupedQueryAttention<B> {
+        &self.self_attn
+    }
+
     /// Lists the points of a block that normalizes both ends of each branch.
     fn block_points(&self, index: usize) -> Vec<PointInfo> {
         let norms = BranchNorms {

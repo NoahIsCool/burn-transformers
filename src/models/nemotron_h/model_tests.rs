@@ -306,7 +306,7 @@ fn checkpoint_declared_next_token_head_runs() {
     assert_eq!(logits.dims(), [1, 2, 32]);
 }
 
-/// Invalid block diagnostics and token indices fail without panicking.
+/// A token index outside the vocabulary fails without panicking.
 #[test]
 fn invalid_inputs_are_contextual_errors() {
     let device = Default::default();
@@ -322,21 +322,6 @@ fn invalid_inputs_are_contextual_errors() {
         )
         .unwrap_err();
     assert!(error.to_string().contains("0..32"));
-    assert!(
-        model
-            .forward(
-                CausalLmInput {
-                    token_ids: Tensor::from_ints([[1]], &device),
-                    token_mask: None,
-                    position_ids: None,
-                },
-                &ForwardOptions {
-                    attentions: true,
-                    ..ForwardOptions::default()
-                },
-            )
-            .is_err()
-    );
 }
 
 /// All-logit and last-logit projections agree at the final position.
@@ -1085,7 +1070,7 @@ fn moe_rejects_empty_and_mis_sized_inputs() {
     );
     for dims in [[0, 8], [3, 7]] {
         let error = moe
-            .forward_tokens(Tensor::zeros(dims, &device), None)
+            .forward_tokens(Tensor::zeros(dims, &device), None, None)
             .err()
             .expect("the flattened input must be rejected");
         assert!(

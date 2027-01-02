@@ -85,9 +85,11 @@ envelope derivation tests are skipped without NumPy, which CI installs.
 **Tiny reference goldens** run inside `cargo test`:
 `tiny_goldens_llama` (seven Llama-family cases), `tiny_goldens_gemma`,
 `tiny_goldens_gpt_oss`, `tiny_goldens_deepseek` (one DeepSeek-V2 and five
-DeepSeek-V3 cases), and `tiny_goldens_fp8` (DeepSeek-V3, Qwen3, and Qwen3-MoE
-stored in FP8), each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32
-tolerance of `1e-5`. For `deepseek-v3-pruned` the generator gives the experts of
+DeepSeek-V3 cases), `deepseek_activations` (every activation of three of these
+DeepSeek checkpoints, in cached calls and in one complete pass, with edits of
+every kind), and `tiny_goldens_fp8` (DeepSeek-V3, Qwen3, and Qwen3-MoE stored in
+FP8), each against Transformers 5.2.0 / PyTorch 2.10.0 at an F32 tolerance of
+`1e-5`. For `deepseek-v3-pruned` the generator gives the experts of
 pruned groups the score of DeepSeek's own code, minus infinity instead of zero,
 and records that in the golden. The FP8 cases have further references for the
 decoded weights rounded to BF16 and to F16 and, for Qwen3-MoE, packed to Q8 and
@@ -97,11 +99,11 @@ parity" below):
 
 ```sh
 cargo test --locked --features metal --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test tiny_goldens_fp8 \
-  -- --ignored --nocapture --test-threads 1
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test deepseek_activations \
+  --test tiny_goldens_fp8 -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cuda --test tiny_goldens_llama --test tiny_goldens_gemma \
-  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test tiny_goldens_fp8 \
-  -- --ignored --nocapture --test-threads 1
+  --test tiny_goldens_gpt_oss --test tiny_goldens_deepseek --test deepseek_activations \
+  --test tiny_goldens_fp8 -- --ignored --nocapture --test-threads 1
 cargo test --locked --features cpu --test tiny_goldens_llama --test tiny_goldens_gemma \
   --test tiny_goldens_gpt_oss cpu:: -- --ignored --nocapture --test-threads 1
 ```
@@ -131,6 +133,30 @@ those exact package versions:
 
 ```sh
 python3 -I scripts/generate_tiny_goldens.py --output tests/fixtures/tiny_goldens [--case NAME ...]
+python3 -I scripts/generate_deepseek_activations.py [--check]
+```
+
+**Activations inside other families.** Logits cannot show whether an activation point holds
+what its name says, or whether an edit acts as it does in the official model.
+`deepseek_activations` above checks this for DeepSeek, and two more comparisons for other
+families. They also run inside `cargo test`, on Flex and in F32:
+
+- `expert_activations` runs tiny Qwen3-MoE and gpt-oss models on a padded batch, as a whole and
+  as a prompt with three single tokens, without an edit and with one at each kind of point. The
+  largest of the 8,916 differences from Transformers 5.2.0 is `1.6e-7` of the sum of an
+  activation's absolute values. The limit is `1e-6`.
+- `official_activations_and_edits_are_reproduced`, a unit test of Qwen3.5 and of Nemotron-H,
+  compares every activation at every token, and the logits after an edit at each point. Its
+  21,348 checksums differ by at most `1.3e-5` from Transformers 5.2.0 (Qwen3.5) and from the
+  commit of Transformers that the library's Nemotron-H follows. The limit is `1e-4`.
+
+The models have weights from a formula, and the fixtures hold checksums. Regenerate them only
+deliberately, with the versions that they name:
+
+```sh
+python3 -I scripts/generate_expert_activations.py --output tests/fixtures/expert_activations.json
+python3 -I scripts/generate_hook_goldens.py --output tests/fixtures/hook_goldens \
+  [--transformers-source CHECKOUT_DIR]
 ```
 
 **Published FP8 checkpoints.** No published FP8 weights have been run. Without
@@ -207,12 +233,32 @@ token, and rows whose prompt holds one token each in different columns. Its
 Flex run is part of `cargo test`; the accelerator tests are ignored:
 
 ```sh
-cargo test --locked --features metal --test backend_parity -- --ignored --nocapture --test-threads 1
-cargo test --locked --features cuda --test backend_parity -- --ignored --nocapture --test-threads 1
+cargo test --locked --features metal,autodiff --test backend_parity -- --ignored --nocapture --test-threads 1
+cargo test --locked --features cuda,autodiff --test backend_parity -- --ignored --nocapture --test-threads 1
 ```
 
 Two of the Llama-family models run once more with an added layer
 (`extension::AttentionLayer`) in the place of every attention.
+
+Hooks and backward passes have cases of their own, because no logit shows
+their errors. For every family with hooks in cached passes, the suite captures
+each point of the catalog in one complete pass and in the three cached runs,
+with and without an edit at every point and with and without the attention
+matrices. With the `autodiff` feature it also differentiates a weighted sum of
+the logits, for every causal model, and compares the gradients at every point
+and of every parameter: over the ragged batch, over a single column, and
+through the cache. These cases have the same bounds as the logits. On an Apple
+M3 Max the largest relative deviation of an activation is `3.9e-6` (attention
+scores of Gemma 2) and of a gradient `1.8e-5` (at a decay of Qwen3.5's delta
+rule).
+
+On a GPU with TF32 products a few gradients move farther than the logits do,
+because backward passes amplify roundings: in a tiny Qwen3.5, rounding the weights
+alone moves one gradient by a fifth of its size on the CPU. Where such a GPU exceeds
+the bound, the test measures on Flex how far weight roundings move that gradient, and
+accepts at most twice as much. An RTX 3090 needs this for 27 of 10,954 gradients, all
+of them in Qwen3.5 and Muse Glimmer. Its 18,688 activations stay within 22 % of the
+bound.
 
 Each accelerator test first probes how its device multiplies F32 matrices.
 Metal, and CUDA GPUs below compute capability 8.0, multiply in F32 and must
@@ -392,7 +438,7 @@ PROPTEST_CASES=20000 cargo test --locked --release \
 
 **Verus.** Every harness must verify with the pinned release, and each
 harness's verified count must equal the one recorded in the
-[harness table](verus/README.md#harnesses): 27 harnesses, 3,524 verified,
+[harness table](verus/README.md#harnesses): 27 harnesses, 3,529 verified,
 0 errors. The gate checks the prover version, runs every harness
 with `--no-cheating`, compares the counts, and writes `verus.json` with the
 per-harness counts and the SHA-256 of every harness and included source.
@@ -451,11 +497,19 @@ Each test verifies the checkpoint/bundle pairing through the bundle's
 Hooks in cached generation have a gate without a reference bundle.
 `--test cached_hooks_artifacts` (same options) generates from the checkpoint in
 `TRANSFORMERS_CACHED_HOOKS_DIR` with captures, an edit of every generated token,
-and an attention knockout, then compares all captures and tokens with one
+an attention knockout, and, in a model with recurrences, a prompt token at which
+the first of them forgets. It then compares all captures and tokens with one
 stateless pass over the same text. `TRANSFORMERS_CACHED_HOOKS_DTYPE` is `f32`
 (default), `f16`, or `bf16`. The root-mean-square difference of a capture,
-relative to its own root-mean-square value, may be `1e-5` in F32 and `1e-2` in
-half precision or where the device multiplies matrices in TF32.
+relative to its own root-mean-square value, may be `1e-5` in F32. In half
+precision, or where the device multiplies matrices in TF32, it may be three
+times what the stateless pass changes there when its embedding moves by one unit
+in the last place. The test's documentation lists the differences of SmolLM-135M
+and Qwen3.5-0.8B on Flex and Metal. The first three layers of DeepSeek-V2-Lite (one
+dense, two sparse) also pass on Flex on x86-64: the largest differences are `5.4e-7`
+in F32, `6.4e-3` in BF16, and `6.1e-3` in F16. So do the first two layers of
+Qwen3-30B-A3B (both sparse, with a vocabulary cut to 16,384 tokens): `5.1e-7` in F32,
+`1.4e-3` in BF16, and `1.8e-3` in F16.
 
 The points inside recurrent mixers and experts have gates without a bundle as well.
 They are ignored unit tests, because they need the crate's F64 evaluation of the
@@ -1209,8 +1263,9 @@ record promotes no checkpoint.
   F16 arithmetic overflows as IEEE F16 does (a cast, sum, or product beyond
   `65,504` gives infinity). The eager attention graph
   (`AttentionPrecisionMode::EagerFp32Softmax`: opt-in for the Llama family,
-  the F16/BF16 default of Muse-Glimmer, the default of GPT-2 and GPT-NeoX, and
-  the graph of score and pattern hooks) still exceeds the envelope in Flex/BF16
+  the F16/BF16 default of Muse-Glimmer, and at that time also the default of
+  GPT-2 and GPT-NeoX and the graph of score and pattern hooks) still exceeds the
+  envelope in Flex/BF16
   cached decode on Qwen3-4B (`1.106` against `1.054`, mean `0.157` against
   `0.100`) although its prompts
   and stateless rows stay within it; a fused dump reproduces the gate's own
@@ -1309,10 +1364,12 @@ profile), and its integrated-head rerun:
 - the packed Muse Q8 smoke's unexplained peak variance (31.87 to 45.68 GB
   across three runs at `c2936fe`; 31.89 GB at `f9f78b5`), to investigate with
   more alternated rounds (no bound applies);
-- Qwen2-7B in F16: uncalibrated, since two official graphs overflow (above),
-  and Burn's finite Metal/F16 logits rest on treating fully overflowed score
-  rows as excluded; no F16 claim is possible until an envelope exists (for
-  example from the SDPA graphs alone, which the current rule does not allow);
+- Qwen2-7B in F16: uncalibrated, since two official graphs overflow (above);
+  no F16 claim is possible until an envelope exists (for example from the SDPA
+  graphs alone, which the current rule does not allow). The finite Metal/F16
+  logits of these runs rest on treating fully overflowed score rows as
+  excluded. Since December 25 the default graph forms its scores in F32, as
+  PyTorch's SDPA does, so that no row overflows; the runs were not repeated;
 - the opt-in eager attention graph's Flex/BF16 cached decode on Qwen3-4B,
   outside the envelope (`1.106` against `1.054`, mean `0.157` against `0.100`)
   where the default graph passes;
@@ -1898,6 +1955,11 @@ python3 scripts/check_release.py --gate package --offline
 python3 scripts/check_release.py --gate guides --offline
 VERUS=/path/to/verus python3 scripts/check_release.py --gate verus
 ```
+
+The `accelerator-compile` gate checks the library with each GPU backend alone,
+and then every target with each GPU backend alone. A lint of all features is no
+substitute: the tests of Metal's packed kernels are left out of a build that also
+has `rocm`.
 
 The `guides` gate compiles every Rust block of `README.md`, `EXPERIMENTS.md`,
 `DICTIONARIES.md`, `TRAINING.md`, `SERVING.md`, `V0_2_INTERFACE.md`, and the

@@ -134,7 +134,9 @@ fn per_row_forward<B: Backend>(
                     mixed
                 }
             };
-            hidden = finish_residual(layer, residual, mixed)?;
+            let residual = residual + mixed;
+            let normalized = layer.post_attention_layernorm.forward(residual.clone());
+            hidden = residual + layer.mlp.forward(normalized)?;
             diagnostics.push(hidden.clone());
         }
         hidden = model.model.norm.forward(hidden);

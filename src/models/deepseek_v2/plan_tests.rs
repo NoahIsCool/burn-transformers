@@ -3,7 +3,8 @@
 use proptest::prelude::*;
 
 use super::{
-    LatentBytes, LatentFault, any_sparse_layer, eligible_experts, latent_cache_bytes, sparse_layer,
+    LatentBytes, LatentFault, any_sparse_layer, eligible_experts, first_edited_after,
+    first_edited_within, latent_cache_bytes, sparse_layer,
 };
 
 /// The reference checked-product chain of the latent cache preflight.
@@ -147,4 +148,27 @@ fn empty_cache_per_token_bytes_saturate_at_the_scalar_factor() {
             per_token: usize::MAX,
         })
     );
+}
+
+proptest! {
+    /// If passes edit all of their tokens or none, the bound is the first edited token itself.
+    ///
+    /// A step appends tokens, edited or not, and then keeps a prefix of the row.
+    #[test]
+    fn the_first_edited_token_is_known_after_every_step(
+        steps in prop::collection::vec((0_usize..4, any::<bool>(), 0_usize..12), 0..12),
+    ) {
+        let mut row: Vec<bool> = Vec::new();
+        let mut first = None;
+        for (count, edited, kept) in steps {
+            if edited {
+                first = first_edited_after(first, row.len(), count);
+            }
+            row.extend(vec![edited; count]);
+            prop_assert_eq!(first, row.iter().position(|&edited| edited));
+            row.truncate(kept);
+            first = first_edited_within(first, row.len());
+            prop_assert_eq!(first, row.iter().position(|&edited| edited));
+        }
+    }
 }

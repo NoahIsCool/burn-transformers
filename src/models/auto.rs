@@ -921,7 +921,7 @@ causal_registry! {
         config: DeepseekV2Config,
         state: DeepseekV2DecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // Muse Glimmer dense decoder with sliding/full hybrid attention.
     MuseGlimmer {
@@ -939,7 +939,7 @@ causal_registry! {
         config: NemotronHConfig,
         state: NemotronHDecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // Qwen3.5/Qwen3.8 gated-DeltaNet and full-attention hybrid decoder.
     Qwen3_5 {
@@ -948,7 +948,7 @@ causal_registry! {
         config: Qwen3_5TextConfig,
         state: Qwen3_5DecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // Qwen3 decoder with token-routed sparse SwiGLU experts.
     Qwen3Moe {
@@ -957,7 +957,7 @@ causal_registry! {
         config: Qwen3MoeConfig,
         state: Qwen3MoeDecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // OpenAI gpt-oss sparse decoder with attention sinks and MXFP4 experts.
     GptOss {
@@ -966,7 +966,7 @@ causal_registry! {
         config: GptOssConfig,
         state: GptOssDecodeState,
         experiments: supported,
-        cached_hooks: pending,
+        cached_hooks: supported,
     },
     // Llama-family dense decoder: Llama 2/3.x, Mistral, Qwen2/2.5, Qwen3, SmolLM3, and OLMo 2.
     Llama {

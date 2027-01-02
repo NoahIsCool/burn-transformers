@@ -382,6 +382,102 @@ fn standalone_cross_attention_reads_the_context_source() {
     assert_eq!(hooks.get(&read).unwrap().dims(), [1, 2, 8]);
 }
 
+/// Edits beside and inside a cross attention reach everything that reads them.
+///
+/// No published encoder-decoder shows the states around its cross attention, or what single
+/// heads of it read. So the parts of the block tell what each activation must be.
+#[test]
+fn cross_attention_blocks_go_on_from_edited_activations() {
+    use crate::intervention::{Capture, Point};
+
+    /// Captures an activation as the block computed it, and as an edit left it.
+    ///
+    /// The edit adds another number at every place, so the heads no longer read the same.
+    fn around<const D: usize>(
+        hooks: &mut Hooks<'_, TestBackend>,
+        point: Point<D>,
+    ) -> [Capture<D>; 2] {
+        let computed = hooks.capture(&point);
+        hooks.edit(&point, |x| {
+            let (shape, device) = (x.dims(), x.device());
+            let places = shape.iter().product::<usize>() as i64;
+            let places = Tensor::<TestBackend, 1, Int>::arange(0..places, &device).float();
+            x * -0.75 + (places * 0.7).sin().reshape(shape)
+        });
+        [computed, hooks.capture(&point)]
+    }
+
+    /// Compares two activations.
+    fn agree<const D: usize>(actual: Tensor<TestBackend, D>, expected: Tensor<TestBackend, D>) {
+        let (actual, expected) = (actual.into_data(), expected.into_data());
+        actual.assert_approx_eq::<f32>(&expected, Tolerance::absolute(1e-6));
+    }
+
+    let device = Default::default();
+    let spec = block(attention(PositionEncodingSpec::None));
+    let cross = CrossAttentionSpec::new(2, 4);
+    let layer = ModularLayer::<TestBackend>::init(&spec, 8, Some(&cross), &device)
+        .unwrap()
+        .map(&mut DeterministicParameters::default());
+    let source = hidden(3, &device) * 0.5 + 0.25;
+    let context = ExecutionContext::contiguous(1, 2, &device)
+        .unwrap()
+        .with_encoder(EncoderContext {
+            hidden: source.clone(),
+            positions: Tensor::<TestBackend, 1, Int>::arange(0..3, &device).reshape([1, 3]),
+            token_mask: None,
+        })
+        .unwrap();
+
+    let address = Layer::decoder(0);
+    let heads = address.cross_attention();
+    let mut hooks = Hooks::new();
+    let before = around(&mut hooks, address.residual_mid());
+    let after = around(&mut hooks, address.residual_mid_cross());
+    let read = [heads.query_input(), heads.key_input(), heads.value_input()]
+        .map(|point| around(&mut hooks, point));
+    let projected = [heads.query(), heads.key(), heads.value()].map(|point| hooks.capture(point));
+    let branches = [
+        address.cross_attention_input(),
+        address.cross_attention_output(),
+        address.mlp_input(),
+        address.mlp_output(),
+        address.residual_post(),
+    ]
+    .map(|point| hooks.capture(point));
+    layer
+        .run_with_hooks(hidden(2, &device), &context, address, &mut hooks)
+        .unwrap();
+    let states = |capture| hooks.get(&capture).unwrap();
+    let [_, before] = before.map(states);
+    let [computed, after] = after.map(states);
+    let [input, output, mlp_input, mlp_output, leaving] = branches.map(states);
+
+    let norm = layer.cross_attention_norm.as_ref().unwrap();
+    agree(input.clone(), norm.prepare(before.clone()).unwrap());
+    agree(computed, norm.finish(before, output).unwrap());
+    let norm = &layer.feed_forward_norm;
+    agree(mlp_input, norm.prepare(after.clone()).unwrap());
+    agree(leaving, norm.finish(after, mlp_output).unwrap());
+
+    // All heads read the same states before the edit, and each its own after it.
+    let attention = &layer.cross_attention.as_ref().unwrap().attention;
+    let projections = [&attention.q_proj, &attention.k_proj, &attention.v_proj];
+    let shared = [input, source.clone(), source];
+    for (part, [computed, left]) in read.into_iter().enumerate() {
+        let shared = shared[part].clone().unsqueeze_dim::<4>(1);
+        agree(hooks.get(&computed).unwrap(), shared.repeat_dim(1, 2));
+        let left = hooks.get(&left).unwrap();
+        let matrix = projections[part].weight.val().unsqueeze::<4>();
+        let own = (0..2).map(|head| {
+            let columns = matrix.clone().narrow(3, head * 4, 4);
+            left.clone().narrow(1, head, 1).matmul(columns)
+        });
+        let expected = Tensor::cat(own.collect(), 1);
+        agree(hooks.get(&projected[part]).unwrap(), expected);
+    }
+}
+
 /// Zero-centered RMS norms reach both the block norm and the Q/K norm.
 #[test]
 fn zero_centered_norms_reach_query_key_normalization() {
@@ -415,10 +511,25 @@ fn differential() -> crate::architecture::DifferentialAttentionSpec {
     }
 }
 
-/// The differential mixer equals the shared kernel applied to the rotated normalized input.
+/// The differential mixer equals the shared kernel applied to the rotated normalized input,
+/// also where a hook edits what its heads read or what enters the kernel.
+///
+/// The block lists the points of that kernel between those of the mixer's input and output.
 #[test]
 fn differential_attention_blocks_run_the_shared_kernel() {
-    use crate::position::{RopeConfig, apply_rotary, rotary_angles};
+    use crate::{
+        attention::AttentionProjection,
+        intervention::Point,
+        position::{RopeConfig, apply_rotary, rotary_angles},
+    };
+
+    /// Largest accepted difference.
+    const TOLERANCE: f32 = 1e-6;
+
+    /// The edit: it keeps zeros and is not a scaling.
+    fn bend<const D: usize>(x: Tensor<TestBackend, D>) -> Tensor<TestBackend, D> {
+        x.clone() * 0.5 + x.clone() * x * 0.25
+    }
 
     let device = Default::default();
     let layer = built(
@@ -434,31 +545,81 @@ fn differential_attention_blocks_run_the_shared_kernel() {
     );
     assert_eq!(mixer.attention.norm_epsilon, 1e-6);
     let context = ExecutionContext::contiguous(1, 5, &device).unwrap();
-    let mut hooks = Hooks::new();
-    let normalized = hooks.capture(Layer::decoder(0).attention_input());
-    let mixed = hooks.capture(Layer::decoder(0).attention_output());
-    layer
-        .run_with_hooks(hidden(5, &device), &context, Layer::decoder(0), &mut hooks)
-        .unwrap();
-    let mut projection = mixer
-        .attention
-        .project_self(hooks.get(&normalized).unwrap())
-        .unwrap();
     let rope = RopeConfig::new(2, 2, 10_000.0, crate::position::RopeScaling::None).unwrap();
     let angles = rotary_angles(rope, context.positions.clone(), 5).unwrap();
-    (projection.query, projection.key) =
-        apply_rotary(projection.query, projection.key, &angles).unwrap();
-    let expected = mixer.attention.attend(projection, None, true).unwrap();
-    hooks
-        .get(&mixed)
-        .unwrap()
-        .into_data()
-        .assert_approx_eq::<f32>(&expected.into_data(), Tolerance::absolute(1e-6));
-    assert!(
-        !layer
-            .activation_points(Layer::decoder(0))
-            .contains(&Layer::decoder(0).self_attention().scores().info())
-    );
+    let block = Layer::decoder(0);
+    let points = block.self_attention();
+
+    // What the mixer of the block reads and returns.
+    let run = |edited: Option<Point<4>>| {
+        let mut hooks = Hooks::new();
+        let read = hooks.capture(block.attention_input());
+        let mixed = hooks.capture(block.attention_output());
+        if let Some(point) = edited {
+            hooks.edit(point, bend);
+        }
+        layer
+            .run_with_hooks(hidden(5, &device), &context, block, &mut hooks)
+            .unwrap();
+        [read, mixed].map(|capture| hooks.get(&capture).unwrap())
+    };
+    // The same from the shared kernel: its projections, and then its attention over them.
+    let project = |states| {
+        let projection = mixer.attention.project_self(states).unwrap();
+        [projection.query, projection.key, projection.value]
+    };
+    let attend = |[query, key, value]: [Tensor<TestBackend, 4>; 3], edited: Option<usize>| {
+        let (query, key) = apply_rotary(query, key, &angles).unwrap();
+        let mut entering = [query, key, value];
+        if let Some(part) = edited {
+            entering[part] = bend(entering[part].clone());
+        }
+        let [query, key, value] = entering;
+        let projection = AttentionProjection {
+            query,
+            key,
+            value,
+            gate: None,
+        };
+        mixer.attention.attend(projection, None, true).unwrap()
+    };
+    let agree = |actual: Tensor<TestBackend, 3>, expected: Tensor<TestBackend, 3>| {
+        let tolerance = Tolerance::absolute(TOLERANCE);
+        actual
+            .into_data()
+            .assert_approx_eq::<f32>(&expected.into_data(), tolerance);
+    };
+
+    let [read, plain] = run(None);
+    agree(plain.clone(), attend(project(read.clone()), None));
+    let edits = [
+        (points.query_input(), points.query()),
+        (points.key_input(), points.key()),
+        (points.value_input(), points.value()),
+    ];
+    for (part, (of_heads, entering)) in edits.into_iter().enumerate() {
+        let mut parts = project(read.clone());
+        parts[part] = project(bend(read.clone()))[part].clone();
+        for (point, expected) in [
+            (of_heads, attend(parts, None)),
+            (entering, attend(project(read.clone()), Some(part))),
+        ] {
+            let name = point.info().name;
+            let [_, edited] = run(Some(point));
+            let moved = (edited.clone() - plain.clone()).abs().max().into_scalar();
+            assert!(moved > 100.0 * TOLERANCE, "{name} moves {moved}");
+            agree(edited, expected);
+        }
+    }
+
+    let mut expected = vec![block.attention_input().with_channels(8)];
+    expected.extend(mixer.attention.activation_points(block.self_attention()));
+    expected.push(block.attention_output().with_channels(8));
+    let catalog = layer.activation_points(block);
+    let listed = catalog
+        .windows(expected.len())
+        .any(|points| points == expected);
+    assert!(listed, "{catalog:?}");
 }
 
 /// Differential attention rejects additive biases and encoder sliding windows, but accepts chunks.

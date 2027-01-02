@@ -12,9 +12,9 @@ There are two ways to a model that uses it:
   module then implements `TokenLayer` or `SequenceLayer` instead of `HiddenTransform`.
   [Layers of your own in loaded models](./added-layers.md) shows how, with this page's mixer
   as an example. Where a layer can go depends on the
-  [model family](./added-layers.md#which-models-take-layers). With it, only the Llama family and
-  Gemma generate text with the cache; other decoder-only models rerun the whole text for each new
-  token.
+  [model family](./added-layers.md#which-models-take-layers). With it, most checkpoints generate
+  text with the cache; models built from a spec and a few others rerun the whole text for each
+  new token.
 - **Write the model around it.** You decide about every part, and you write the forward pass.
   This page does that and ends with a complete model.
 
@@ -82,7 +82,7 @@ correct for unpadded input.
 
 `block.run(...)` runs the block alone, and `block.run_with_hooks(...)` with hooks.
 
-Two Burn 0.21 operations can go wrong without an error, and this library has a replacement
+Three Burn 0.21 operations can go wrong without an error, and this library has a replacement
 for each:
 
 - To add a dimension to a tensor that is a view of another one, such as the result of `slice` or
@@ -93,6 +93,9 @@ for each:
 - For layer normalization, use `normalization::LayerNormConfig` instead of
   `burn::nn::LayerNormConfig`. In F16, on a GPU or an `Autodiff` backend, Burn's version can
   turn a token with one very large channel into zeros.
+- For attention, use the [parts below](#ready-made-parts) instead of
+  `burn::tensor::module::attention`. In F16, on a GPU or an `Autodiff` backend, Burn's version
+  can return NaN, because a query and a key may multiply to more than 65,504.
 
 ## Ready-made parts
 

@@ -28,10 +28,18 @@
 //! every bit of its output stays.
 //!
 //! A column of padding holds no token, so its IDs, neurons, and outputs read zero and take
-//! no edit. The layer still runs experts for it, as it does without hooks; no token reads
-//! what they add.
+//! no edit. A layer that is given every column still runs experts for padding, as it does
+//! without hooks; no token reads what they add. The other points read zero at padding if the
+//! caller declares that ([`Hooks::run_with_validity`]), and the layer goes on with these
+//! zeros. Models declare the points that an action reads, so a capture of the scores can send
+//! padding to other experts. That changes how some backends round the rows of tokens. A cached
+//! pass may give a layer its tokens alone ([`PackedTokens`]). Padding then reads zero at every
+//! point.
 
-use burn::tensor::{Bool, DType, FloatDType, Int, Tensor, TensorData, backend::Backend};
+use burn::{
+    module::{Module, ModuleVisitor, Param},
+    tensor::{Bool, DType, FloatDType, Int, Tensor, TensorData, backend::Backend},
+};
 
 use super::{
     RoutedRows, assignment,
@@ -43,8 +51,8 @@ use super::{
 use crate::{
     Error, Result,
     architecture::TokenMask,
-    intervention::{Hooks, Layer, Point, PointInfo},
-    operations,
+    intervention::{Axis, Hooks, Layer, Point, PointInfo},
+    layout, operations,
     projection::rows::row_view,
 };
 
@@ -65,6 +73,57 @@ pub(crate) fn sparse_points(layer: Layer, shared: bool) -> Vec<PointInfo> {
         points.extend([layer.routed_output().info(), layer.shared_output().info()]);
     }
     points
+}
+
+/// Lists [`sparse_points`] with the extents that the layer fixes.
+///
+/// `slots` of the `experts` run for each token and write vectors of `width` channels. The
+/// router scores every expert. Their neurons have one number if no consumer changed some
+/// of the experts. A layer without experts states nothing.
+pub(crate) fn sized_sparse_points<B: Backend>(
+    layer: Layer,
+    shared: bool,
+    experts: &impl ExpertBank<B>,
+    slots: usize,
+    width: usize,
+) -> Vec<PointInfo> {
+    let points = sparse_points(layer, shared);
+    if experts.count() == 0 {
+        return points;
+    }
+    let neurons = common_neurons(experts, width);
+    let sized = |point: PointInfo| {
+        let channels = if point == layer.expert_neurons().info() {
+            neurons
+        } else {
+            Some(width)
+        };
+        let point = point
+            .with_size(Axis::EXPERT, experts.count())
+            .with_size(Axis::EXPERT_SLOT, slots);
+        match channels {
+            Some(channels) => point.with_size(Axis::Channel, channels),
+            None => point,
+        }
+    };
+    points.into_iter().map(sized).collect()
+}
+
+/// Returns how many neurons every expert has, or `None` if their numbers differ.
+///
+/// The experts write vectors of `width` channels, so their output matrices have `width`
+/// elements per neuron. Counting elements draws no parameter. A weight that was not
+/// loaded yet does not say which of its axes holds the neurons, because a checkpoint may
+/// store it transposed.
+fn common_neurons<B: Backend>(experts: &impl ExpertBank<B>, width: usize) -> Option<usize> {
+    let neurons = |expert| {
+        let weight = &experts.output_projection(expert).weight;
+        weight.lazy_shape().num_elements().checked_div(width)
+    };
+    let first = neurons(0)?;
+    (1..experts.count())
+        .all(|expert| neurons(expert) == Some(first))
+        .then_some(first)
 }
 
 /// Routes `[token, expert]` scores, showing them and the decision to the hooks, if any.
@@ -115,6 +174,43 @@ pub(crate) fn branches<B: Backend, const D: usize>(
     ])
 }
 
+/// The tokens of a pass whose padding never reaches a sparse layer.
+///
+/// The layer evaluates one row per token, text by text. The hooks still see the columns of
+/// the pass, so rows move there and back whenever an action wants them.
+pub(crate) trait PackedTokens<B: Backend> {
+    /// Returns the rows and columns of the pass, `[batch, token]`.
+    fn columns(&self) -> [usize; 2];
+
+    /// Moves `[row, channel]` to the columns `[batch, token, channel]`, with zero at padding.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape error for another number of rows than the pass has tokens.
+    fn to_columns(&self, rows: Tensor<B, 2>) -> Result<Tensor<B, 3>>;
+
+    /// Undoes [`Self::to_columns`]. What the padding holds is lost.
+    ///
+    /// # Errors
+    ///
+    /// Returns a shape error for other columns than those of the pass.
+    fn to_rows(&self, columns: Tensor<B, 3>) -> Result<Tensor<B, 2>>;
+}
+
+/// The columns of a pass that the rows of a sparse layer stand for.
+enum LayerRows<'h, B: Backend> {
+    /// Every column, text by text.
+    Columns {
+        /// Columns that hold a token, `[batch, token]`; all of them without a mask.
+        mask: Option<&'h TokenMask<B>>,
+    },
+    /// Every token, text by text.
+    Tokens(
+        /// The block's own rule for the column of each token.
+        &'h dyn PackedTokens<B>,
+    ),
+}
+
 /// The hooks of one sparse layer, with the layout of the pass that runs it.
 pub(crate) struct MoeHooks<'h, 'a, B: Backend> {
     /// Actions and added layers of the executing pass.
@@ -123,8 +219,8 @@ pub(crate) struct MoeHooks<'h, 'a, B: Backend> {
     layer: Layer,
     /// Rows and columns of the pass, `[batch, token]`.
     shape: [usize; 2],
-    /// Columns that hold a token, `[batch, token]`; all of them without a mask.
-    mask: Option<&'h TokenMask<B>>,
+    /// Which of these columns the layer evaluates.
+    rows: LayerRows<'h, B>,
 }
 
 impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
@@ -152,14 +248,48 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
             hooks,
             layer,
             shape,
-            mask,
+            rows: LayerRows::Columns { mask },
         })
     }
 
-    /// Emits one vector per token and returns it in the shape that it came in.
+    /// Addresses the points of `layer` in a cached pass that gives the layer only `tokens`.
+    pub(crate) fn packed(
+        hooks: &'h mut Hooks<'a, B>,
+        layer: Layer,
+        tokens: &'h dyn PackedTokens<B>,
+    ) -> Self {
+        Self {
+            hooks,
+            layer,
+            shape: tokens.columns(),
+            rows: LayerRows::Tokens(tokens),
+        }
+    }
+
+    /// Moves the layer's `[row, channel]` to the columns `[batch, token, channel]` of the pass.
+    fn to_columns(&self, rows: Tensor<B, 2>) -> Result<Tensor<B, 3>> {
+        let ([batch, tokens], [_, channels]) = (self.shape, rows.dims());
+        match self.rows {
+            LayerRows::Columns { .. } => Ok(layout::reshape(rows, [batch, tokens, channels])),
+            LayerRows::Tokens(packed) => packed.to_columns(rows),
+        }
+    }
+
+    /// Undoes [`Self::to_columns`].
+    fn to_rows(&self, columns: Tensor<B, 3>) -> Result<Tensor<B, 2>> {
+        let [batch, tokens, channels] = columns.dims();
+        match self.rows {
+            LayerRows::Columns { .. } => Ok(columns.reshape([batch * tokens, channels])),
+            LayerRows::Tokens(packed) => packed.to_rows(columns),
+        }
+    }
+
+    /// Emits one vector per row of the layer and returns it in the shape that it came in.
     ///
-    /// The channels are the last axis. The axes before it, together, run over the tokens
-    /// of the pass.
+    /// The channels are the last axis. The axes before it, together, run over the rows.
+    /// They move only if something needs the point. A layer that is given every column goes
+    /// on with what the point showed, so padding that reads zero is zero from there on. Packed
+    /// tokens have no such rows and return only to take an edit.
     ///
     /// # Errors
     ///
@@ -169,13 +299,26 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         point: Point<3>,
         vectors: Tensor<B, D>,
     ) -> Result<Tensor<B, D>> {
-        let [batch, tokens] = self.shape;
-        let shape = vectors.dims();
-        let shown = vectors.reshape([batch, tokens, shape[D - 1]]);
-        Ok(self.hooks.apply(point, shown)?.reshape(shape))
+        let ([batch, tokens], shape) = (self.shape, vectors.dims());
+        let channels = shape[D - 1];
+        if !self.hooks.needs_point(point.info()) {
+            let (dtype, device) = (vectors.dtype(), vectors.device());
+            let shape = [batch, tokens, channels];
+            self.hooks.skip_point(point, shape, dtype, &device)?;
+            return Ok(vectors);
+        }
+        let packed = matches!(self.rows, LayerRows::Tokens(_));
+        let unchanged = packed && !self.hooks.is_edited(point.info());
+        let rows = shape[..D - 1].iter().product();
+        let columns = self.to_columns(vectors.clone().reshape([rows, channels]))?;
+        let shown = self.hooks.apply(point, columns)?;
+        if unchanged {
+            return Ok(vectors);
+        }
+        Ok(layout::reshape(self.to_rows(shown)?, shape))
     }
 
-    /// Emits the chosen experts, `[batch * token, slot]`, as F32 numbers.
+    /// Emits the chosen experts, `[row, slot]`, as F32 numbers.
     ///
     /// F32 represents every ID below `2^24` exactly.
     fn emit_ids(&mut self, experts: &Tensor<B, 2, Int>) -> Result<()> {
@@ -187,7 +330,7 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
                 .hooks
                 .skip_point(point, shape, DType::F32, &experts.device());
         }
-        let ids = experts.clone().reshape(shape).cast(FloatDType::F32);
+        let ids = self.to_columns(experts.clone().cast(FloatDType::F32))?;
         self.hooks.apply_read_only(
             point,
             hide(ids, self.padding(shape).as_ref()),
@@ -199,7 +342,8 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
     ///
     /// Returns the `[assignments, output]` contributions in dispatch order, after any
     /// edit. Returns `None` in a pass that needs neither neurons nor outputs, which
-    /// dispatch then evaluates in its own bounded blocks.
+    /// dispatch then evaluates in its own bounded blocks. Either way, the experts of a fresh
+    /// model draw their parameters in the same order, so that a seed gives the same weights.
     ///
     /// # Errors
     ///
@@ -210,18 +354,16 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         experts: &impl ExpertBank<B>,
         rows: &RoutedRows<B>,
     ) -> Result<Option<Tensor<B, 2>>> {
+        if !self.hooks.has_work() {
+            return Ok(None);
+        }
         let points = [self.layer.expert_neurons(), self.layer.expert_outputs()];
         let dtypes = [rows.input.dtype(), rows.precision.accumulation_dtype];
         let [batch, tokens] = self.shape;
         let slots = rows.slots();
         let mut needed = [false; 2];
-        for (index, width) in experts
-            .output_projection(0)
-            .weight
-            .dims()
-            .into_iter()
-            .enumerate()
-        {
+        let widths = experts.output_projection(0).widths();
+        for (index, width) in widths.into_iter().enumerate() {
             let point = points[index].clone();
             needed[index] = self.hooks.needs_point(point.info());
             if !needed[index] {
@@ -233,14 +375,17 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         if needed == [false; 2] {
             return Ok(None);
         }
-        let layout = SlotLayout::new([batch, tokens, slots], rows)?;
+        let places = SlotLayout::new(rows)?;
         let [neurons_point, outputs_point] = points;
         let outputs = if needed[0] {
             check_equal_neurons(experts)?;
             let neurons = rows.evaluate(experts, |expert, input, batch_rows| {
-                experts.neurons(expert, input, batch_rows)
+                let neurons = experts.neurons(expert, input, batch_rows)?;
+                // Otherwise the next expert would draw its parameters first.
+                experts.output_projection(expert).visit(&mut Draw);
+                Ok(neurons)
             })?;
-            let neurons = self.emit_rows(neurons_point, neurons, &layout)?;
+            let neurons = self.emit_rows(neurons_point, neurons, &places)?;
             rows.map_experts(experts, |expert, range, batch_rows| {
                 let neurons = neurons.clone().slice([range]);
                 let projection = row_view(experts.output_projection(expert), batch_rows)?;
@@ -253,10 +398,10 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         };
         let weights = rows.weights.clone().select(0, rows.order.clone());
         let contributions =
-            weighted_expert_contribution(outputs, weights.unsqueeze_dim(1), rows.precision);
+            weighted_expert_contribution(outputs, layout::insert_axis(weights, 1), rows.precision);
         if needed[1] {
             return self
-                .emit_rows(outputs_point, contributions, &layout)
+                .emit_rows(outputs_point, contributions, &places)
                 .map(Some);
         }
         Ok(Some(contributions))
@@ -270,10 +415,12 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         &mut self,
         point: Point<4>,
         rows: Tensor<B, 2>,
-        layout: &SlotLayout<B>,
+        places: &SlotLayout<B>,
     ) -> Result<Tensor<B, 2>> {
         let edited = self.hooks.is_edited(point.info());
-        let computed = layout.slots(rows.clone());
+        let ([batch, tokens], [_, channels]) = (self.shape, rows.dims());
+        let columns = self.to_columns(places.join(rows.clone()))?;
+        let computed = layout::reshape(columns, [batch, tokens, places.slots, channels]);
         let padding = self.padding(computed.dims());
         let shown = self.hooks.apply_constrained(
             point,
@@ -283,18 +430,36 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
         if !edited {
             return Ok(rows);
         }
-        Ok(layout.rows(match padding {
+        let shown = match padding {
             Some(padding) => shown.mask_where(padding, computed),
             None => shown,
-        }))
+        };
+        let columns = shown.reshape([batch, tokens, places.slots * channels]);
+        Ok(places.split(self.to_rows(columns)?))
     }
 
     /// Marks the elements of a `[batch, token, ..]` activation that belong to padding.
+    ///
+    /// Returns `None` for packed tokens: padding is zero in their columns, and an edit there
+    /// has no row to go to.
     fn padding<const D: usize>(&self, shape: [usize; D]) -> Option<Tensor<B, D, Bool>> {
-        let mask = self.mask?.as_tensor().clone();
+        let LayerRows::Columns { mask: Some(mask) } = self.rows else {
+            return None;
+        };
         let mut columns = [1; D];
         columns[..2].copy_from_slice(&self.shape);
-        Some(mask.bool_not().reshape(columns).expand(shape))
+        let padding = layout::reshape(mask.as_tensor().clone().bool_not(), columns);
+        Some(padding.expand(shape))
+    }
+}
+
+/// Draws the parameters that are still lazy.
+struct Draw;
+
+impl<B: Backend> ModuleVisitor<B> for Draw {
+    /// Reads the parameter, which draws it.
+    fn visit_float<const D: usize>(&mut self, parameter: &Param<Tensor<B, D>>) {
+        let _value = parameter.val();
     }
 }
 
@@ -307,7 +472,7 @@ impl<'h, 'a, B: Backend> MoeHooks<'h, 'a, B> {
 ///
 /// Returns a shape error that names the first expert with another number of neurons.
 fn check_equal_neurons<B: Backend>(experts: &impl ExpertBank<B>) -> Result<()> {
-    let neurons = |expert| experts.output_projection(expert).weight.dims()[0];
+    let neurons = |expert| experts.output_projection(expert).widths()[0];
     let expected = neurons(0);
     match (1..experts.count()).find(|&expert| neurons(expert) != expected) {
         None => Ok(()),
@@ -333,10 +498,10 @@ fn hide<B: Backend, const D: usize>(
     }
 }
 
-/// The way between rows grouped by expert and slots grouped by token.
+/// The way between rows grouped by expert and slots grouped by the row of their token.
 struct SlotLayout<B: Backend> {
-    /// `[batch, token, slot]`.
-    shape: [usize; 3],
+    /// Slots of every token.
+    slots: usize,
     /// Flattened `(token, slot)` assignment of every row.
     order: Tensor<B, 1, Int>,
     /// Row of every flattened assignment.
@@ -350,7 +515,7 @@ impl<B: Backend> SlotLayout<B> {
     ///
     /// Returns a shape error for an assignment count beyond the index type, which the
     /// plan of the dispatch has already excluded.
-    fn new(shape: [usize; 3], rows: &RoutedRows<B>) -> Result<Self> {
+    fn new(rows: &RoutedRows<B>) -> Result<Self> {
         let inverse = rows_of_assignments(&rows.plan.order);
         let count = inverse.len();
         let inverse = assignment::signed_order(&inverse).ok_or_else(|| {
@@ -362,25 +527,24 @@ impl<B: Backend> SlotLayout<B> {
         })?;
         let data = TensorData::new(inverse, [count]);
         Ok(Self {
-            shape,
+            slots: rows.slots(),
             order: rows.order.clone(),
             inverse: Tensor::from_data(data, &rows.input.device()),
         })
     }
 
-    /// Gathers `[assignments, channel]` rows into `[batch, token, slot, channel]`.
-    fn slots(&self, rows: Tensor<B, 2>) -> Tensor<B, 4> {
-        let [batch, tokens, slots] = self.shape;
-        let channels = rows.dims()[1];
+    /// Gathers `[assignments, channel]` rows into one `[token, slot * channel]` row per token.
+    fn join(&self, rows: Tensor<B, 2>) -> Tensor<B, 2> {
+        let [assignments, channels] = rows.dims();
         rows.select(0, self.inverse.clone())
-            .reshape([batch, tokens, slots, channels])
+            .reshape([assignments / self.slots, self.slots * channels])
     }
 
-    /// Undoes [`Self::slots`].
-    fn rows(&self, slots: Tensor<B, 4>) -> Tensor<B, 2> {
-        let [batch, tokens, slots_per_token, channels] = slots.dims();
+    /// Undoes [`Self::join`].
+    fn split(&self, slots: Tensor<B, 2>) -> Tensor<B, 2> {
+        let [tokens, width] = slots.dims();
         slots
-            .reshape([batch * tokens * slots_per_token, channels])
+            .reshape([tokens * self.slots, width / self.slots])
             .select(0, self.order.clone())
     }
 }

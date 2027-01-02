@@ -65,10 +65,17 @@ pub(super) fn valid(rows: &Rows) -> Vec<Vec<bool>> {
     rows.iter().map(row).collect()
 }
 
-/// Runs the model on some rows and returns `[batch, token, vocabulary]` logits, zero at padding.
+/// Sets the padding of `[batch, token, channel]` values of some rows to zero.
 ///
-/// What a model computes at padding means nothing, and some families zero a padded
+/// What a model computes at padding means nothing, and most families zero a padded
 /// activation as soon as an action reads its point.
+fn blank_padding<B: Backend>(values: Tensor<B, 3>, rows: &Rows) -> Tensor<B, 3> {
+    let tokens = mask_from_rows::<B>(&valid(rows)).as_tensor().clone();
+    let padding = insert_axis::<_, 2, 3, _>(tokens.bool_not(), 2).expand(values.dims());
+    values.mask_fill(padding, 0.0)
+}
+
+/// Runs the model on some rows and returns `[batch, token, vocabulary]` logits, zero at padding.
 pub(super) fn logits<B: Backend, M: Model<B>>(
     model: &M,
     rows: &Rows,
@@ -79,10 +86,7 @@ pub(super) fn logits<B: Backend, M: Model<B>>(
         ..ForwardOptions::default()
     };
     let output = model.forward_with_hooks(input(rows), &options, hooks);
-    let logits = output.unwrap().logits;
-    let tokens = mask_from_rows::<B>(&valid(rows)).as_tensor().clone();
-    let padding = insert_axis::<_, 2, 3, _>(tokens.bool_not(), 2).expand(logits.dims());
-    logits.mask_fill(padding, 0.0)
+    blank_padding(output.unwrap().logits, rows)
 }
 
 /// Pads two texts to one width, the first on the left and the second on the right.
@@ -160,9 +164,14 @@ pub(crate) fn assert_deep_experts_conform<M: Model<TestBackend>>(
         if let Some(layer) = describe(index) {
             let mut hooks = Hooks::new();
             let capture = layer.capture(&mut hooks);
-            let captured = run(&mut hooks).hidden.into_data();
-            let expected = plain.hidden.clone().into_data();
-            assert_eq!(captured, expected, "captures changed block {index}");
+            let captured = run(&mut hooks).hidden;
+            let [captured, expected] =
+                [captured, plain.hidden.clone()].map(|states| blank_padding(states, rows));
+            assert_eq!(
+                captured.into_data(),
+                expected.into_data(),
+                "captures changed block {index}"
+            );
             let values = capture.read(&hooks);
             // A difference of the size of the tolerance must be small for this model.
             let smallest = values.neurons.largest().min(values.outputs.largest());

@@ -40,9 +40,10 @@ With Burn 0.21, `reshape` and `unsqueeze_dim` can go wrong there when they add a
 ([GPU habits](./building-blocks/backends.md#gpu-habits)). To add one dimension, use
 `transformers::operations::insert_axis`.
 
-If the numbers are wrong only in F16, look for Burn's own `LayerNorm`. In Burn 0.21 it can
-lose a whole token on a GPU, without an error. Use `LayerNormConfig` from
-`transformers::normalization` instead.
+If the numbers are wrong only in F16, look for Burn's own `LayerNorm` and its `attention`
+function. In Burn 0.21, the first can lose a whole token on a GPU and the second can return
+NaN. Use `LayerNormConfig` from `transformers::normalization` and the
+[attention parts](./building-blocks/custom-modules.md#ready-made-parts) of this library instead.
 
 ## Hooks
 
@@ -52,11 +53,12 @@ The model does not show hooks that tensor. Print
 [its catalog](./building-blocks/points.md#asking-the-model) to see what it has. The usual
 causes are:
 
-- **`.scores()` and `.pattern()`:** gpt-oss, Qwen3.5, Qwen3-MoE, Nemotron-H, and T5 need
-  [`EagerFp32Softmax`](./building-blocks/attention.md#reading-scores-and-patterns) first.
+- **`.scores()` and `.pattern()`:** T5 needs
+  [`EagerFp32Softmax`](./building-blocks/attention.md#reading-scores-and-patterns) first, and
+  Muse Glimmer has neither.
 - **`residual_mid()`, `mlp_content()`, `mlp_neurons()`, `self_attention().head_output()`, the
-  inputs of single heads, and the divisors of the norms:** only the Llama family, Gemma, and
-  models built from a spec have them.
+  inputs of single heads, and the divisors of the norms:** Muse Glimmer, T5, GPT-2, and
+  GPT-NeoX do not have them yet.
 - **A [staged run](./building-blocks/stages.md):** a hook works only in the call that runs
   its block.
 
@@ -83,9 +85,9 @@ A selection such as `.token(9)` is larger than the tensor. Indices start at zero
 
 **"hooks in cached passes are not implemented for model_type …"**
 
-So far, only checkpoints of the Llama family and Gemma take hooks while they generate. For
-the others, [rerun the whole text](./building-blocks/generation.md#rerun-the-whole-text)
-for each new token.
+Muse Glimmer does not take hooks while it generates yet.
+[Rerun the whole text](./building-blocks/generation.md#rerun-the-whole-text) for each new token
+instead.
 
 **"has experts instead of one MLP"**, **"has no attention heads"**, or **"has multi-head latent attention"**
 
@@ -102,15 +104,14 @@ These errors come from an `ExtendedModel`
 
 **"layers cannot replace or wrap a computation of this model yet"**
 
-`replace` and `wrap` work in the Llama family, Gemma, and models built from a spec. In the
-other families, `insert` the layer after an activation.
+`replace` and `wrap` do not work in Muse Glimmer, T5, GPT-2, and GPT-NeoX yet. There, `insert`
+the layer after an activation.
 
 **"layers added to this model do not run in cached passes, which generate text"**
 
-Only the Llama family and Gemma generate text through the cache with added layers. In the
-other decoder-only
-models, [rerun the whole text](./building-blocks/generation.md#rerun-the-whole-text) for
-each new token. If you wrap a model built from a spec in an `ExtendedModel`, the compiler
+Muse Glimmer does not generate text through the cache with added layers yet.
+[Rerun the whole text](./building-blocks/generation.md#rerun-the-whole-text) for each new token.
+If you wrap a model built from a spec, GPT-2, or GPT-NeoX in an `ExtendedModel`, the compiler
 already refuses `generate_causal`.
 
 **"an added layer replaces decoder.layers.1.mlp, which emits this activation"**

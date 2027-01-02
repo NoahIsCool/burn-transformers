@@ -20,8 +20,8 @@ conditions.
 autodiff, and the choice of CPU or GPU backend work as they do in any other Burn
 project, and there is no separate trainer to learn. A
 [layer that you add](./building-blocks/added-layers.md) to a loaded model is a Burn module
-as well. It can run in every family, but while text is generated only in the Llama family
-and Gemma. [LoRA adapters](./fine-tuning.md#lora-adapters) train with the same loop and can
+as well. It can run in every family, and in most of them also while text is generated.
+[LoRA adapters](./fine-tuning.md#lora-adapters) train with the same loop and can
 be exchanged with Python's PEFT library; they are experimental.
 
 It is also strict. A checkpoint tensor that is missing, unexpected, or of the

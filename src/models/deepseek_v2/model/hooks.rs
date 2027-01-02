@@ -4,25 +4,33 @@
 //!
 //! [`DeepseekV2ForCausalLm::activation_points`] lists, in emission order:
 //!
-//! 1. `decoder.embedding` — token embeddings `[batch, token, channel]`;
-//! 2. per block `i`: `residual.pre`, `attention.input` (after the input RMS
-//!    norm), MLA's `query_latent` (low-rank-query checkpoints only) and
-//!    `kv_latent` `[batch, token, rank]`, the expanded attention tensors
-//!    `query`, `key`, `value` `[batch, head, token, channel]`, `scores` and
-//!    `pattern` `[batch, head, query, key]`, and `head_context`, then
-//!    `attention.output`, `mlp.input`; sparse blocks emit
-//!    `mlp.router_logits` `[batch, token, expert]` (F32, edits change which
-//!    experts run), per selected expert `mlp.expert_ids`,
-//!    `mlp.router_weights`, `mlp.expert_neurons` and `mlp.expert_outputs`
-//!    (F32, see [`Layer::expert_outputs`]), then `mlp.routed_output` and
-//!    `mlp.shared_output`, dense blocks `mlp.pre_activation` and
-//!    `mlp.activation` (the SwiGLU gate branch); finally `mlp.output` and
-//!    `residual.post`;
-//! 3. `decoder.final_norm`.
+//! 1. `decoder.embedding`, the token embeddings `[batch, token, channel]`;
+//! 2. for every block
+//!    - `residual.pre`, the divisor `attention_norm.scale` of the first norm, and
+//!      `attention.input`;
+//!    - the points of latent attention, which
+//!      [`MultiLatentAttention::activation_points`](crate::mla::MultiLatentAttention::activation_points)
+//!      describes: what every head reads, the bottleneck `query_latent` of a checkpoint
+//!      with low-rank queries, the latent `kv_latent` of keys and values, the queries, keys,
+//!      and values expanded from them, scores, pattern, and what every head computes;
+//!    - `attention.output`, `residual.mid`, the divisor `mlp_norm.scale` of the second norm,
+//!      and `mlp.input`;
+//!    - in a dense block both branches of the SwiGLU, their product, and thereby the neurons
+//!      (`mlp.pre_activation`, `mlp.activation`, `mlp.content`, `mlp.neurons`);
+//!    - in a sparse block `mlp.router_logits` `[batch, token, expert]`, whose edits change
+//!      which experts run, per selected expert `mlp.expert_ids`, `mlp.router_weights`,
+//!      `mlp.expert_neurons`, and `mlp.expert_outputs` (see [`Layer::expert_outputs`]), and
+//!      the two summands `mlp.routed_output` and `mlp.shared_output`;
+//!    - `mlp.output` and `residual.post`;
+//! 3. the divisor `decoder.final_norm_scale` and `decoder.final_norm`.
 //!
-//! Requesting any MLA point makes that layer evaluate the reference graph on
-//! one full `[batch, head, query, key]` plane (the points are that plane's
-//! tensors); every other point keeps the bounded chunked attention.
+//! A pass computes what an action needs and no more: attention forms one full
+//! `[batch, head, query, key]` plane only for the scores and the pattern, and keys and values
+//! of every head only where they are read or changed. A captured padding token reads zero.
+//!
+//! Every block, its attention, and its feed-forward network are
+//! [`components`](crate::architecture::HookedModel::components), which a consumer can replace
+//! or wrap.
 //!
 //! # Staged execution
 //!
@@ -33,7 +41,7 @@
 //! ([`ExecutionContext::attention_for`](crate::experiment::ExecutionContext::attention_for)) replace causal visibility for a
 //! layer: `causal` adds bottom-right causality, `allowed` restricts links,
 //! and `bias` adds to the scaled scores, always together with padding. Such
-//! layers evaluate one full score plane. Cached decoding is not hookable.
+//! layers evaluate one full score plane.
 
 use core::ops::Range;
 
@@ -44,24 +52,31 @@ use crate::{
     architecture::{HookedModel, StagedModel},
     attention::{padding_attention_mask, union_exclusions},
     experiment::{AttentionPolicy, ExecutionContext, HiddenState},
-    intervention::{Hooks, Layer, PointInfo, Stack},
-    models::shared::{DeferredChecks, check_nonempty_mask, ensure_same_device},
+    intervention::{Component, Hooks, Layer, PointInfo, Stack},
+    models::{
+        llama::model::graph::decoder_components,
+        shared::{
+            DeferredChecks, check_nonempty_mask, ensure_same_device,
+            padding::{padding_validity, run_padded},
+            patterns::reject_nested_attentions,
+        },
+    },
 };
 
 use super::{
-    AttentionInputs, CustomConnectivity, DeepseekV2ForCausalLm, DeepseekV2Model, PARAMETERS,
-    PositionalVisibility, input_names,
+    DeepseekV2ForCausalLm, DeepseekV2Model, PARAMETERS, SequenceKeys, input_names,
+    sequence::Connectivity,
 };
 
 impl<B: Backend> DeepseekV2ForCausalLm<B> {
-    /// Lists every activation point in emission order (module documentation).
+    /// Lists every activation point in emission order, with the extents the model fixes.
     #[must_use]
     pub fn activation_points(&self) -> Vec<PointInfo> {
-        let mut points = vec![Stack::Decoder.embedding().info()];
+        let mut points = vec![self.model.embedding_point()];
         for (index, layer) in self.model.layers.iter().enumerate() {
             points.extend(layer.activation_points(Layer::decoder(index)));
         }
-        points.push(Stack::Decoder.final_norm().info());
+        points.extend(self.model.final_points());
         points
     }
 
@@ -69,22 +84,29 @@ impl<B: Backend> DeepseekV2ForCausalLm<B> {
     ///
     /// Edits participate in every later computation and stay in the autodiff
     /// graph. Hooks are validated against [`Self::activation_points`] before
-    /// any computation. Probabilities (`options.attentions`) cannot be
-    /// combined with attention-internal points; capture `pattern` instead.
+    /// any computation. With a token mask, padded entries of every point that an
+    /// action reads are zero and stay zero.
     ///
     /// # Errors
     ///
     /// Returns the errors of [`Self::forward`], hook-scope validation errors,
-    /// and the errors of registered actions.
+    /// the errors of registered actions, and a capability error for
+    /// `options.attentions`: capture the pattern of every layer instead.
     pub fn forward_with_hooks(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        hooks.run(self.activation_points(), |hooks| {
-            let backbone = self.model.forward(&input, options, Some(hooks))?;
-            self.finish_forward(&input, options, backbone)
+        let validity = padding_validity(
+            || self.activation_points(),
+            input.token_mask.as_ref(),
+            &self.model.embed_tokens.weight.lazy_device(),
+            hooks,
+        )?;
+        hooks.run_with_validity(self.activation_points(), validity, |hooks| {
+            reject_nested_attentions(options)?;
+            self.run_sequence(&input, options, hooks)
         })
     }
 }
@@ -98,6 +120,11 @@ impl<B: Backend> HookedModel<B> for DeepseekV2ForCausalLm<B> {
     /// Delegates to [`DeepseekV2ForCausalLm::activation_points`].
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(Self::activation_points(self))
+    }
+
+    /// Lists every block, its attention, and its feed-forward network.
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(decoder_components(self.model.layers.len()))
     }
 
     /// Delegates to [`DeepseekV2ForCausalLm::forward_with_hooks`].
@@ -128,7 +155,9 @@ impl<B: Backend> StagedModel<B> for DeepseekV2ForCausalLm<B> {
         input: CausalLmInput<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.embedding().info()], |hooks| {
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let (points, mask) = (vec![self.model.embedding_point()], input.token_mask.clone());
+        run_padded(points, mask, &device, hooks, |hooks| {
             let (positions, _) = self.model.validate_public_input(&input)?;
             let context = ExecutionContext::new(positions, input.token_mask.clone())?;
             let hidden = hooks.apply(
@@ -151,16 +180,23 @@ impl<B: Backend> StagedModel<B> for DeepseekV2ForCausalLm<B> {
             .clone()
             .flat_map(|index| self.model.layers[index].activation_points(Layer::decoder(index)))
             .collect();
-        hooks.run(points, |hooks| self.model.run_layers(state, range, hooks))
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.model.run_layers(state, range, hooks)
+        })
     }
 
-    /// Applies the final RMS norm once and emits the final-norm point.
+    /// Applies the final RMS norm once and emits its divisor and its result.
     fn normalize_with_hooks(
         &self,
         state: HiddenState<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.final_norm().info()], |hooks| {
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let points = self.model.final_points().to_vec();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
             let mut state = state;
             self.model.check_staged_hidden(&state)?;
             if state.normalized {
@@ -169,10 +205,7 @@ impl<B: Backend> StagedModel<B> for DeepseekV2ForCausalLm<B> {
                     "the state is already normalized",
                 ));
             }
-            state.hidden = hooks.apply(
-                Stack::Decoder.final_norm(),
-                self.model.norm.forward(state.hidden),
-            )?;
+            state.hidden = self.model.normalize(state.hidden, hooks)?;
             state.normalized = true;
             Ok(state)
         })
@@ -180,6 +213,23 @@ impl<B: Backend> StagedModel<B> for DeepseekV2ForCausalLm<B> {
 }
 
 impl<B: Backend> DeepseekV2Model<B> {
+    /// Describes the residual stream before the first block.
+    fn embedding_point(&self) -> PointInfo {
+        Stack::Decoder
+            .embedding()
+            .with_channels(self.config.hidden_size)
+    }
+
+    /// Lists the points of the final norm, in emission order.
+    fn final_points(&self) -> [PointInfo; 2] {
+        [
+            Stack::Decoder.final_norm_scale().with_channels(1),
+            Stack::Decoder
+                .final_norm()
+                .with_channels(self.config.hidden_size),
+        ]
+    }
+
     /// Names a part of the staged execution in an error about this model.
     fn execution_field(&self, part: &str) -> String {
         format!("{}.execution.{part}", self.config.family())
@@ -257,40 +307,23 @@ impl<B: Backend> DeepseekV2Model<B> {
             "position",
         );
         checks.run(&format!("{}.execution", self.config.family()))?;
-        let policies = range
-            .clone()
-            .map(|index| {
-                let policy = context.attention_for(Layer::decoder(index), true);
-                policy.validate([batch, heads, sequence, sequence], &device)?;
-                custom_connectivity(policy, context, batch, heads, sequence)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let angles = self.rotary_tables(context.positions.clone(), context.evaluated_context)?;
-        let visibility = PositionalVisibility::causal_columns(
-            sequence,
-            context
-                .token_mask
-                .as_ref()
-                .map(|mask| mask.as_tensor().clone()),
-            &device,
-        )?;
-        let inputs = AttentionInputs {
-            token_mask: context.token_mask.as_ref(),
-            angles: &angles,
-            visibility: &visibility,
-            policy: self.execution_policy,
-            retain_attention: false,
-        };
-        for (index, custom) in range.clone().zip(policies) {
-            state.hidden = self.layers[index]
-                .forward(
-                    state.hidden,
-                    &inputs,
-                    custom.as_ref(),
-                    Layer::decoder(index),
-                    Some(hooks),
-                )?
-                .hidden;
+        let mut connectivity = Vec::new();
+        for index in range.clone() {
+            let policy = context.attention_for(Layer::decoder(index), true);
+            policy.validate([batch, heads, sequence, sequence], &device)?;
+            let own = custom_connectivity(policy, context, batch, heads, sequence)?;
+            connectivity.extend(own.map(|own| (index, own)));
+        }
+        let mut keys = SequenceKeys::causal(
+            self,
+            context.positions.clone(),
+            context.evaluated_context,
+            context.token_mask.as_ref(),
+        )?
+        .with_connectivity(connectivity);
+        for index in range.clone() {
+            (state.hidden, _) =
+                self.layers[index].forward(state.hidden, index, &mut keys, hooks)?;
         }
         state.next_layer = range.end;
         Ok(state)
@@ -308,7 +341,7 @@ fn custom_connectivity<B: Backend>(
     batch: usize,
     heads: usize,
     sequence: usize,
-) -> Result<Option<CustomConnectivity<B>>> {
+) -> Result<Option<Connectivity<B>>> {
     if policy.causal && policy.allowed.is_none() && policy.bias.is_none() {
         return Ok(None);
     }
@@ -325,7 +358,7 @@ fn custom_connectivity<B: Backend>(
     let disallowed = policy
         .allowed
         .map(|allowed| allowed.bool_not().expand(shape));
-    Ok(Some(CustomConnectivity {
+    Ok(Some(Connectivity {
         causal: policy.causal,
         exclusion: union_exclusions(padding, disallowed),
         bias: policy.bias,

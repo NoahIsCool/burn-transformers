@@ -65,7 +65,7 @@ for set in "${SETS[@]}"; do
                cuda_operations cuda_logits qwen35_cuda cuda_benchmarks; do
         [ -f "tests/$t.rs" ] && targets+=(--test "$t")
       done
-      build main --features cuda,tokenizers,chat-templates "${targets[@]}";;
+      build main --features cuda,tokenizers,chat-templates,autodiff "${targets[@]}";;
     flan) build flan --no-default-features --features std,cuda,tokenizers --test flan_t5_small;;
     tracing)
       if [ -f tests/packed_cuda_kernels.rs ]; then

@@ -19,27 +19,22 @@
 //! [`prefill`](crate::CausalLanguageModel::prefill) and
 //! [`decode`](crate::CausalLanguageModel::decode) validate the call with one
 //! device-to-host read (`prepare_stateful_rows`), lay the batch out as one
-//! right-padded `[batch, N]` block with the shared [`CompactBatch`] (row `b`'s
+//! right-padded `[batch, N]` block with the shared [`CompactCall`] (row `b`'s
 //! `n_b` new tokens in slots `0..n_b` at cache positions `L_b + i`), then run
-//! every block once over the whole block:
+//! every block once over the whole block. Attention runs over [`CachedKeys`],
+//! whose module explains how a step stores, reads, and masks keys. The learned
+//! sinks keep every row, even a padding slot's, a finite softmax. The routed
+//! experts of every block dispatch all rows' tokens together.
 //!
-//! 1. full layers write their new keys and values *ahead* into slots
-//!    `[L_b, L_b + n_b)` and attend over one view of `[0, max_b (L_b + n_b))`
-//!    read through a plan built once per step;
-//! 2. ring layers read their history through a per-step plan, append the
-//!    step's own keys as a second segment, and record them in the step;
-//! 3. one exclusion plane per group and step applies causality `j <= p`, the
-//!    window `p - W < j`, and key validity. When every row starts at the same
-//!    length and fills the block, a full read is exactly bottom-right causal,
-//!    which the attention call applies itself (one-token decode: no mask).
-//!    Excluded keys get probability zero (see "Clean tails" for when their
-//!    values are zeroed), and the learned sinks keep every row, even a
-//!    padding slot's, a finite softmax;
-//! 4. the routed experts of every block dispatch all rows' tokens together;
-//! 5. after the vocabulary projection succeeds, the step is published
-//!    atomically: lengths advance and ring writes land, or nothing changes. A
-//!    failure leaves the committed state untouched (write-ahead slots beyond
-//!    the lengths are unreachable).
+//! After the vocabulary projection succeeds, the step is published
+//! atomically: lengths advance and ring writes land, or nothing changes. A
+//! failure leaves the committed state untouched (write-ahead slots beyond
+//! the lengths are unreachable).
+//!
+//! Hooks see the points of the stateless pass. Tokens are addressed by the
+//! caller's columns and attention keys by cache position. Actions run before
+//! the step is published, so a failing one leaves the state as it was. An
+//! edited key or value is what the cache stores.
 //!
 //! # Clean tails
 //!
@@ -55,9 +50,11 @@
 //! tails are clean that masked copy of every full layer's values (one
 //! `[batch, K, T, h]` select per layer and step) is skipped: on Flex, a
 //! ragged 8-row decode over about 1000 cached keys (width 256, four layers)
-//! took 7.5–8.1 ms per step instead of 11.8–12.9 ms. Ring slots cycle
-//! through a row's own older tokens, so ring layers always zero invalid
-//! values.
+//! took 7.5–8.1 ms per step instead of 11.8–12.9 ms. The flag does not cover
+//! rings, whose slots keep dropped tokens after a truncation too, so ring
+//! layers always zero invalid values.
+//!
+//! # Rows without tokens
 //!
 //! Prefill rejects rows without valid tokens; decode accepts them as no-ops
 //! with exact zero outputs. Speculative transactions are not supported
@@ -77,196 +74,101 @@
 use core::num::NonZeroUsize;
 use std::path::Path;
 
-use burn::tensor::{Bool, DType, Tensor, backend::Backend};
+use burn::tensor::{DType, backend::Backend};
 
 use crate::{
-    CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions,
-    LogitsSelection, Result, TokenMask,
-    architecture::DecodeState as ArchitectureDecodeState,
-    attention::{AttentionConnectivity, AttentionProjection, GroupedQueryAttention},
+    CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
+    architecture::{DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel},
+    attention::AttentionConnectivity,
     cache::{
-        CacheConfig, KvBatchReadPlan, KvBatchSegment, KvCacheStorage, KvLayerPair,
-        NativeKvCacheSpec, RowCopy, StepBank, TensorCacheError, TensorDecodeState,
-        TensorStepWrites,
+        CacheConfig, KvCacheStorage, NativeKvCacheSpec, RowCopy, TensorCacheError,
+        TensorDecodeState, TensorStepWrites,
     },
-    intervention::{AttentionPoints, Hooks},
+    intervention::Hooks,
     models::{
-        qwen3_5::model::batch::{CompactBatch, ensure_cacheable_rotary_context},
+        llama::model::graph::attention_patterns,
+        qwen3_5::model::batch::ensure_cacheable_rotary_context,
         shared::{
-            EmptyRows, StatefulContract, StatefulRows, ensure_same_device, prepare_stateful_rows,
-            session::forward_session_operations, validate_logits_selection,
+            EmptyRows, StatefulContract, StatefulRows,
+            cached_keys::{
+                CacheGroup, CacheLayout, CacheSlot, CachedKeys, CompactCall, pass_layout,
+            },
+            decoder_plan::{cache_slots, group_indices, truncation_leaves_bytes, widest_context},
+            ensure_same_device,
+            patterns::{reject_nested_attentions, with_attention_patterns},
+            prepare_stateful_rows,
+            session::forward_session_operations,
+            validate_logits_selection,
         },
     },
-    position::RotaryAngles,
 };
 
 use super::super::{GptOssArchitecture, GptOssConfig, plan::ring_assignment};
-use super::{GptOssForCausalLm, INPUT_NAMES, LayerKeys};
-use crate::models::shared::decoder_plan::{
-    cache_slots, group_indices, truncation_leaves_bytes, widest_context,
-};
+use super::{GptOssForCausalLm, INPUT_NAMES};
 
 /// Owner named when an input lives on another device than the cache.
 const DECODE_STATE: &str = "gpt-oss decode state";
 
 // Cache layout.
 
-/// Where one layer's keys and values live.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CacheSlot {
-    /// The layer lives in the full-storage group.
-    Full(
-        /// Layer index inside the group.
-        usize,
-    ),
-    /// The layer lives in the sliding-ring group.
-    Ring(
-        /// Layer index inside the group.
-        usize,
-    ),
-}
-
-/// One native-KV group: its index in the bank and its specification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct CacheGroup {
-    /// Group index in the main bank.
-    index: usize,
-    /// Allocated geometry.
-    spec: NativeKvCacheSpec,
-}
-
-/// The cache groups of a model under one cache configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CacheLayout {
-    /// Slot of every decoder layer, in model order.
-    slots: Vec<CacheSlot>,
-    /// Full-storage group, when any layer uses it.
-    full: Option<CacheGroup>,
-    /// Sliding-ring group, when any layer uses it.
-    ring: Option<CacheGroup>,
-    /// Window of the ring group.
-    window: Option<NonZeroUsize>,
-}
-
-impl CacheLayout {
-    /// Derives the layout of `architecture` for `capacity` tokens stored in `dtype`.
-    ///
-    /// The ring assignment, slot numbering, and group indices are the
-    /// Verus-verified `ring_assignment`, `cache_slots`, and `group_indices`.
-    fn plan(architecture: &GptOssArchitecture, capacity: usize, dtype: DType) -> Result<Self> {
-        let sliding: Vec<bool> = architecture
-            .layers
-            .iter()
-            .map(|layer| *layer != AttentionConnectivity::Global)
-            .collect();
-        let assignment = ring_assignment(&sliding, architecture.sliding_window(), capacity);
-        let ring_window = NonZeroUsize::new(assignment.window);
-        let in_ring = assignment.in_ring;
-        let numbering = cache_slots(&in_ring);
-        let groups = group_indices(numbering.full_layers, numbering.ring_layers);
-        let spec = |layers, storage| {
-            NativeKvCacheSpec::new(
-                layers,
-                architecture.key_value_heads,
-                architecture.head_dim,
-                storage,
-                dtype,
-            )
-        };
-        let full = groups
-            .full
-            .map(|index| {
-                spec(numbering.full_layers, KvCacheStorage::Full)
-                    .map(|spec| CacheGroup { index, spec })
-            })
-            .transpose()?;
-        let ring = match (ring_window, groups.ring) {
-            (Some(window), Some(index)) => Some(CacheGroup {
+/// Plans the cache groups of `architecture` for `capacity` tokens stored in `dtype`.
+///
+/// The ring assignment, slot numbering, and group indices are the
+/// Verus-verified `ring_assignment`, `cache_slots`, and `group_indices`.
+fn cache_layout(
+    architecture: &GptOssArchitecture,
+    capacity: usize,
+    dtype: DType,
+) -> Result<CacheLayout> {
+    let sliding: Vec<bool> = architecture
+        .layers
+        .iter()
+        .map(|layer| *layer != AttentionConnectivity::Global)
+        .collect();
+    let assignment = ring_assignment(&sliding, architecture.sliding_window(), capacity);
+    let numbering = cache_slots(&assignment.in_ring);
+    let groups = group_indices(numbering.full_layers, numbering.ring_layers);
+    let spec = |layers, storage| {
+        NativeKvCacheSpec::new(
+            layers,
+            architecture.key_value_heads,
+            architecture.head_dim,
+            storage,
+            dtype,
+        )
+    };
+    let full = groups
+        .full
+        .map(|index| {
+            spec(numbering.full_layers, KvCacheStorage::Full).map(|spec| CacheGroup {
                 index,
-                spec: spec(numbering.ring_layers, KvCacheStorage::SlidingRing)?
-                    .with_sliding_window(window),
-            }),
-            _ => None,
-        };
-        let slots = in_ring
-            .iter()
-            .zip(&numbering.slots)
-            .map(|(&ring, &slot)| {
-                if ring {
-                    CacheSlot::Ring(slot)
-                } else {
-                    CacheSlot::Full(slot)
-                }
+                spec,
+                window: None,
             })
-            .collect();
-        Ok(Self {
-            slots,
-            full,
-            ring,
-            window: ring_window,
         })
-    }
-
-    /// Allocates the groups of this layout in a fresh decode state.
-    fn allocate<B: Backend>(
-        &self,
-        config: CacheConfig,
-        batch_size: usize,
-        device: &B::Device,
-    ) -> Result<TensorDecodeState<B>> {
-        let mut tensors = TensorDecodeState::new(config, batch_size, device)?;
-        for group in [self.full, self.ring].into_iter().flatten() {
-            let index = tensors.main_mut().add_native_kv(group.spec)?;
-            if index != group.index {
-                return Err(Error::Cache(format!(
-                    "gpt-oss KV group must be {}, found {index}",
-                    group.index
-                )));
-            }
+        .transpose()?;
+    let ring = match (NonZeroUsize::new(assignment.window), groups.ring) {
+        (Some(window), Some(index)) => Some(CacheGroup {
+            index,
+            spec: spec(numbering.ring_layers, KvCacheStorage::SlidingRing)?
+                .with_sliding_window(window),
+            window: Some(window),
+        }),
+        _ => None,
+    };
+    let slot = |(&ring, &slot)| {
+        if ring {
+            CacheSlot::Ring(slot)
+        } else {
+            CacheSlot::Full(slot)
         }
-        Ok(tensors)
-    }
-
-    /// Pairs the storage of every decoder layer in `source` with its storage here.
-    ///
-    /// Both layouts describe one model, but capacities may differ, and a
-    /// sliding layer lives in the ring group only when its window is below
-    /// the capacity.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`Error::Cache`] when the layouts have different layer counts.
-    fn fed_by(&self, source: &Self) -> Result<Vec<KvLayerPair>> {
-        let own = self.locations();
-        let other = source.locations();
-        if own.len() != other.len() {
-            return Err(Error::Cache(format!(
-                "cannot copy rows from a decode state of {} layers into one of {}",
-                other.len(),
-                own.len()
-            )));
-        }
-        Ok(other
-            .into_iter()
-            .zip(own)
-            .map(|(source, destination)| KvLayerPair {
-                source,
-                destination,
-            })
-            .collect())
-    }
-
-    /// Returns the `(group, layer)` indices of every decoder layer, in model order.
-    fn locations(&self) -> Vec<(usize, usize)> {
-        let index = |group: Option<CacheGroup>| group.map_or(0, |group| group.index);
-        self.slots
-            .iter()
-            .map(|slot| match *slot {
-                CacheSlot::Full(layer) => (index(self.full), layer),
-                CacheSlot::Ring(layer) => (index(self.ring), layer),
-            })
-            .collect()
-    }
+    };
+    let slots = assignment.in_ring.iter().zip(&numbering.slots);
+    Ok(CacheLayout {
+        slots: slots.map(slot).collect(),
+        full,
+        ring,
+    })
 }
 
 // The decode state.
@@ -301,7 +203,7 @@ impl<B: Backend> GptOssDecodeState<B> {
                 ),
             ));
         }
-        let layout = CacheLayout::plan(architecture, capacity, model.model.activation_dtype())?;
+        let layout = cache_layout(architecture, capacity, model.model.activation_dtype())?;
         let tensors = layout.allocate(config, batch_size, device)?;
         Ok(Self {
             tensors,
@@ -328,20 +230,12 @@ impl<B: Backend> GptOssDecodeState<B> {
 
     /// Checks that this state was allocated for `model` and is unchanged.
     fn validate_for(&self, model: &GptOssForCausalLm<B>) -> Result<()> {
-        let expected = CacheLayout::plan(
+        let expected = cache_layout(
             model.architecture(),
             self.tensors.capacity(),
             model.model.activation_dtype(),
         )?;
-        let groups = [expected.full, expected.ring].into_iter().flatten();
-        let intact = groups.clone().count() == self.tensors.main().native_kv_count()
-            && groups.into_iter().all(|group| {
-                self.tensors
-                    .main()
-                    .native_kv(group.index)
-                    .is_ok_and(|cache| cache.spec() == group.spec)
-            });
-        if expected != self.layout || !intact {
+        if expected != self.layout || !expected.is_held_by(&self.tensors) {
             return Err(Error::Cache(
                 "gpt-oss decode state was allocated for a different model".into(),
             ));
@@ -433,198 +327,6 @@ impl<B: Backend> ArchitectureDecodeState<B> for GptOssDecodeState<B> {
     forward_session_operations!(tensors);
 }
 
-// The cached step's keys.
-
-/// Keys of one batched step: cache groups, per-step plans, and shared masks.
-struct CachedKeys<'s, B: Backend> {
-    /// The state being extended; only this step writes it.
-    state: &'s mut TensorDecodeState<B>,
-    /// The step's pending writes.
-    step: TensorStepWrites<B>,
-    /// Layer-to-group assignment.
-    layout: &'s CacheLayout,
-    /// The step's compact block: slot validity and cache positions.
-    batch: &'s CompactBatch<B>,
-    /// Rotary tables of the block.
-    angles: RotaryAngles<B>,
-    /// Query heads `H`, the exclusion plane's head extent.
-    heads: usize,
-    /// Whether invalid full-storage slots are known to hold zero.
-    clean_tail: bool,
-    /// Read plan of the full group through the step's write-ahead.
-    full_plan: Option<KvBatchReadPlan<B>>,
-    /// Read plan of the ring group's committed history.
-    ring_plan: Option<KvBatchReadPlan<B>>,
-    /// Exclusions of the full group, built by its first layer.
-    full_mask: Option<Tensor<B, 4, Bool>>,
-    /// Exclusions of the ring group, built by its first layer.
-    ring_mask: Option<Tensor<B, 4, Bool>>,
-}
-
-impl<'s, B: Backend> CachedKeys<'s, B> {
-    /// Starts a step appending the compact `batch` to `state`.
-    ///
-    /// `clean_tail` is the state's flag at the step's start; the caller
-    /// clears the state's own flag for the step's duration, because from the
-    /// first write-ahead until publication a failure would abandon bytes
-    /// beyond the lengths.
-    fn new(
-        state: &'s mut TensorDecodeState<B>,
-        layout: &'s CacheLayout,
-        batch: &'s CompactBatch<B>,
-        angles: RotaryAngles<B>,
-        heads: usize,
-        clean_tail: bool,
-    ) -> Result<Self> {
-        let step = state.step(batch.counts())?;
-        let full_plan = layout
-            .full
-            .map(|group| state.kv_read_plan_through(&step, group.index))
-            .transpose()?;
-        let ring_plan = layout
-            .ring
-            .map(|group| state.kv_read_plan(StepBank::Main, group.index))
-            .transpose()?;
-        Ok(Self {
-            state,
-            step,
-            layout,
-            batch,
-            angles,
-            heads,
-            clean_tail,
-            full_plan,
-            ring_plan,
-            full_mask: None,
-            ring_mask: None,
-        })
-    }
-
-    /// Returns every visible key of a full-group layer, writing the step's keys ahead.
-    fn full_segment(
-        &mut self,
-        slot: usize,
-        projection: &AttentionProjection<B>,
-    ) -> Result<KvBatchSegment<B>> {
-        let (group, plan) = self
-            .layout
-            .full
-            .zip(self.full_plan.as_ref())
-            .ok_or_else(|| Error::Cache("gpt-oss full KV group is missing".into()))?;
-        self.state.write_kv_ahead(
-            &mut self.step,
-            group.index,
-            slot,
-            projection.key.clone(),
-            projection.value.clone(),
-        )?;
-        self.state
-            .read_kv_through(&self.step, group.index, slot, plan)?
-            .materialize()
-            .ok_or_else(|| Error::Cache("gpt-oss full KV read returned no keys".into()))
-    }
-
-    /// Returns a ring layer's history followed by the step's keys, recording them.
-    fn ring_segment(
-        &mut self,
-        slot: usize,
-        projection: &AttentionProjection<B>,
-    ) -> Result<KvBatchSegment<B>> {
-        let (group, plan) = self
-            .layout
-            .ring
-            .zip(self.ring_plan.as_ref())
-            .ok_or_else(|| Error::Cache("gpt-oss sliding KV group is missing".into()))?;
-        let history = self
-            .state
-            .main()
-            .native_kv(group.index)?
-            .read_batch(slot, plan)?;
-        let fresh = self.state.step_token_segment(
-            &self.step,
-            projection.key.clone(),
-            projection.value.clone(),
-        )?;
-        self.step.push_kv_batch(
-            group.index,
-            slot,
-            projection.key.clone(),
-            projection.value.clone(),
-        );
-        history
-            .with_segment(fresh)?
-            .materialize()
-            .ok_or_else(|| Error::Cache("gpt-oss sliding KV read returned no keys".into()))
-    }
-
-    /// Returns the group's exclusions and whether the attention call adds causality.
-    ///
-    /// A full-storage read is chronological; when every key is valid and the
-    /// batch is uniform (one shared length, no padding slot), bottom-right
-    /// causality alone is exact. Otherwise the group's shared plane is built
-    /// on first use and reused by its other layers.
-    fn visibility(
-        &mut self,
-        ring: bool,
-        segment: &KvBatchSegment<B>,
-    ) -> Result<(Option<Tensor<B, 4, Bool>>, bool)> {
-        if !ring && self.batch.is_uniform() && segment.key_valid().is_none() {
-            return Ok((None, true));
-        }
-        let (cached, window) = if ring {
-            (&mut self.ring_mask, self.layout.window)
-        } else {
-            (&mut self.full_mask, None)
-        };
-        if let Some(mask) = cached {
-            return Ok((Some(mask.clone()), false));
-        }
-        let mask = segment.exclusion_mask(self.batch.cache_positions(), self.heads, window)?;
-        *cached = Some(mask.clone());
-        Ok((Some(mask), false))
-    }
-}
-
-impl<B: Backend> LayerKeys<B> for CachedKeys<'_, B> {
-    /// Returns the block's rotary tables.
-    fn angles(&self) -> &RotaryAngles<B> {
-        &self.angles
-    }
-
-    /// Returns which slots of the compact step hold a token.
-    fn token_mask(&self) -> Option<TokenMask<B>> {
-        self.batch.token_mask()
-    }
-
-    /// Attends over the layer's cached history plus the step's own keys.
-    fn attend(
-        &mut self,
-        layer: usize,
-        attention: &GroupedQueryAttention<B>,
-        mut projection: AttentionProjection<B>,
-        points: AttentionPoints,
-        hooks: &mut Hooks<'_, B>,
-    ) -> Result<Tensor<B, 3>> {
-        let slot = self.layout.slots.get(layer).copied().ok_or_else(|| {
-            Error::Cache(format!(
-                "gpt-oss decode state has no slot for layer {layer}"
-            ))
-        })?;
-        let (segment, ring) = match slot {
-            CacheSlot::Full(slot) => (self.full_segment(slot, &projection)?, false),
-            CacheSlot::Ring(slot) => (self.ring_segment(slot, &projection)?, true),
-        };
-        let (mask, causal) = self.visibility(ring, &segment)?;
-        projection.key = segment.keys().clone();
-        projection.value = if ring || !self.clean_tail {
-            segment.masked_values()
-        } else {
-            segment.values().clone()
-        };
-        attention.attend_with_hooks(projection, mask, None, causal, points, hooks)
-    }
-}
-
 // The cached forward pass.
 
 /// A stateful call: prefill rejects empty rows, decode accepts them.
@@ -638,6 +340,10 @@ enum Phase {
 
 impl<B: Backend> GptOssForCausalLm<B> {
     /// Runs one batched step of `input` against `state` and publishes it.
+    ///
+    /// `options.attentions` captures every layer's probabilities over the cache
+    /// positions of the longest row. A layer in the ring shows zeros at the
+    /// positions that its window has left behind.
     fn forward_cached(
         &self,
         input: CausalLmInput<B>,
@@ -645,11 +351,43 @@ impl<B: Backend> GptOssForCausalLm<B> {
         options: &ForwardOptions,
         phase: Phase,
     ) -> Result<CausalLmOutput<B>> {
-        if options.attentions {
-            return Err(Error::BackendCapability(
-                "gpt-oss cached passes do not capture attention probabilities; use the stateless forward with eager attention".into(),
-            ));
+        let rows = self.check_call(&input, state, options, phase)?;
+        if !options.attentions || rows.is_inactive() {
+            return self.append_rows(&input, &rows, state, options, &mut Hooks::new());
         }
+        let patterns = attention_patterns(self.model.layers.len());
+        with_attention_patterns(patterns, options, |options, hooks| {
+            self.append_rows(&input, &rows, state, options, hooks)
+        })
+    }
+
+    /// Runs [`Self::forward_cached`] inside a pass of `hooks`.
+    ///
+    /// The pass belongs to the sequence that `hooks` is processing, if any, and is a scope
+    /// of its own otherwise. A call in which no row has a token computes nothing: its
+    /// columns count as skipped.
+    fn forward_cached_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut GptOssDecodeState<B>,
+        options: &ForwardOptions,
+        phase: Phase,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        hooks.discard_results();
+        reject_nested_attentions(options)?;
+        let rows = self.check_call(&input, state, options, phase)?;
+        self.append_rows(&input, &rows, state, options, hooks)
+    }
+
+    /// Validates one call against the model, the state, and the options.
+    fn check_call(
+        &self,
+        input: &CausalLmInput<B>,
+        state: &GptOssDecodeState<B>,
+        options: &ForwardOptions,
+        phase: Phase,
+    ) -> Result<StatefulRows> {
         state.validate_for(self)?;
         if state.tensors.has_active_transaction() {
             return Err(TensorCacheError::TransactionActive {
@@ -657,71 +395,83 @@ impl<B: Backend> GptOssForCausalLm<B> {
             }
             .into());
         }
-        let rows = self.prepare_rows(&input, state, phase)?;
+        let rows = self.prepare_rows(input, state, phase)?;
         validate_logits_selection(&options.logits, rows.sequence)?;
-        let contexts: Vec<usize> = rows.active_contexts().map(|(_, context)| context).collect();
-        let context = widest_context(&contexts);
-        ensure_cacheable_rotary_context(self.architecture().rope, context, "gpt-oss")?;
-        let retain_router_logits = self.retains_router_logits(options);
-        if rows.token_counts.iter().all(|&count| count == 0) {
-            return self.inactive_output(&input, &rows, options, retain_router_logits);
+        ensure_cacheable_rotary_context(
+            self.architecture().rope,
+            evaluated_context(&rows),
+            "gpt-oss",
+        )?;
+        Ok(rows)
+    }
+
+    /// Appends validated rows to the cache in one hook pass and publishes the step.
+    fn append_rows(
+        &self,
+        input: &CausalLmInput<B>,
+        rows: &StatefulRows,
+        state: &mut GptOssDecodeState<B>,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        let lengths = state.tensors.lengths().to_vec();
+        if rows.is_inactive() {
+            hooks.skip_columns(rows.sequence)?;
+            let longest = lengths.into_iter().max().unwrap_or(0);
+            let requested = self.requested(options);
+            let tokens = input.token_mask.as_ref();
+            let stack = self.model.stack();
+            return stack.inactive_output(rows, longest, options, requested, |routers| {
+                self.auxiliary_loss(routers, tokens)
+            });
         }
         let device = state.tensors.device().clone();
-        let batch = CompactBatch::new(
-            &rows.valid_indices,
-            rows.sequence,
-            state.tensors.lengths(),
-            &device,
+        let clean_tail = state.clean_tail;
+        let (output, writes) = hooks.run_pass(
+            || self.activation_points(),
+            || pass_layout(rows, &lengths, &device),
+            |hooks| self.run_step(input, rows, state, options, hooks),
         )?;
-        // Padding slots are evaluated and discarded, so they carry token 0
-        // and position 0 instead of the caller's arbitrary sentinels.
-        let tokens = batch.compact(&input.token_ids, 0);
-        let positions = match &input.position_ids {
-            Some(positions) => batch.compact(positions, 0),
-            None => batch.cache_positions().clone(),
-        };
-        let angles = self.model.rotary_tables(positions, context)?;
-        let heads = self.architecture().query_heads;
+        state.tensors.publish_step(writes)?;
+        // A published step fills exactly the slots that it commits.
+        state.clean_tail = clean_tail;
+        Ok(output)
+    }
+
+    /// Computes one step, returning its output and the writes to publish.
+    ///
+    /// From the first write until publication a failure abandons bytes behind the rows'
+    /// tokens, so the state's tails count as unclean when this returns.
+    fn run_step(
+        &self,
+        input: &CausalLmInput<B>,
+        rows: &StatefulRows,
+        state: &mut GptOssDecodeState<B>,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<(CausalLmOutput<B>, TensorStepWrites<B>)> {
+        let call = CompactCall::new(input, rows, state.tensors.lengths())?;
+        let angles = self
+            .model
+            .rotary_tables(call.positions, evaluated_context(rows))?;
+        let batch = &call.batch;
         let clean_tail = core::mem::replace(&mut state.clean_tail, false);
         let GptOssDecodeState {
             tensors, layout, ..
         } = state;
-        let mut keys = CachedKeys::new(tensors, layout, &batch, angles, heads, clean_tail)?;
-        let mut hidden = self.model.embed_tokens.forward(tokens);
-        let mut hidden_states = Vec::new();
-        let mut router_logits = Vec::new();
-        for (index, layer) in self.model.layers.iter().enumerate() {
-            if options.hidden_states {
-                hidden_states.push(batch.restore(hidden.clone()));
-            }
-            let (output, logits) = layer.forward(hidden, index, &mut keys, &mut Hooks::new())?;
-            hidden = output;
-            if retain_router_logits {
-                router_logits.push(batch.restore(logits));
-            }
-        }
-        let (step, clean_tail) = (keys.step, keys.clean_tail);
-        if options.hidden_states {
-            hidden_states.push(batch.restore(hidden.clone()));
-        }
-        let hidden = self.model.norm.forward(hidden);
-        let selected = batch.select(hidden.clone(), &options.logits, rows.last_columns())?;
+        let mut keys = CachedKeys::new(tensors, layout, batch, angles, clean_tail)?;
+        let requested = self.requested(options);
+        let stack = self.model.stack();
+        let (hidden, kept) = stack.run(call.tokens, &mut keys, requested, hooks)?;
+        let writes = keys.finish();
+        let selected = batch.select(hidden, &options.logits, rows.last_columns())?;
         let logits = self.project_logits(selected)?;
-        let final_hidden_state = options.hidden_states.then(|| batch.restore(hidden));
-        if let Some(final_states) = &final_hidden_state {
-            hidden_states.push(final_states.clone());
-        }
-        let output = self.assemble(
-            logits,
-            final_hidden_state,
-            hidden_states,
-            router_logits,
-            input.token_mask.as_ref(),
-            options,
-        )?;
-        state.tensors.publish_step(step)?;
-        state.clean_tail = clean_tail;
-        Ok(output)
+        let output = kept
+            .restore(batch)
+            .into_output(logits, requested, |routers| {
+                self.auxiliary_loss(routers, input.token_mask.as_ref())
+            })?;
+        Ok((output, writes))
     }
 
     /// Validates the call against the state's cursors with one device read.
@@ -755,43 +505,12 @@ impl<B: Backend> GptOssForCausalLm<B> {
             },
         )
     }
+}
 
-    /// Returns exact zeros for a call in which no row appends a token.
-    fn inactive_output(
-        &self,
-        input: &CausalLmInput<B>,
-        rows: &StatefulRows,
-        options: &ForwardOptions,
-        retain_router_logits: bool,
-    ) -> Result<CausalLmOutput<B>> {
-        let architecture = self.architecture();
-        let selected = match &options.logits {
-            LogitsSelection::All => rows.sequence,
-            LogitsSelection::Last => 1,
-            LogitsSelection::Positions(positions) => positions.len(),
-        };
-        let device = self.model.embed_tokens.weight.lazy_device();
-        let dtype = self.model.activation_dtype();
-        let zeros = |tokens, width| Tensor::zeros([rows.batch, tokens, width], (&device, dtype));
-        let states = zeros(rows.sequence, architecture.hidden_size);
-        let router_logits = if retain_router_logits {
-            vec![zeros(rows.sequence, architecture.experts); architecture.num_layers()]
-        } else {
-            Vec::new()
-        };
-        self.assemble(
-            zeros(selected, architecture.vocab_size),
-            options.hidden_states.then(|| states.clone()),
-            if options.hidden_states {
-                vec![states; architecture.num_layers() + 2]
-            } else {
-                Vec::new()
-            },
-            router_logits,
-            input.token_mask.as_ref(),
-            options,
-        )
-    }
+/// Returns the longest rotary context of the rows that append tokens, or one.
+fn evaluated_context(rows: &StatefulRows) -> usize {
+    let contexts: Vec<usize> = rows.active_contexts().map(|(_, context)| context).collect();
+    widest_context(&contexts)
 }
 
 impl<B: Backend> CausalLanguageModel<B> for GptOssForCausalLm<B> {
@@ -836,15 +555,38 @@ impl<B: Backend> CausalLanguageModel<B> for GptOssForCausalLm<B> {
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        let input = CausalLmInput {
-            token_ids: input.token_ids,
-            token_mask: input.token_mask,
-            position_ids: input.position_ids,
-        };
-        self.forward_cached(input, state, options, Phase::Decode)
+        self.forward_cached(input.into(), state, options, Phase::Decode)
+    }
+}
+
+impl<B: Backend> HookedCausalLanguageModel<B> for GptOssForCausalLm<B> {
+    /// Runs [`CausalLanguageModel::prefill`] as one pass of `hooks`.
+    fn prefill_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.forward_cached_with_hooks(input, state, options, Phase::Prefill, hooks)
+    }
+
+    /// Runs [`CausalLanguageModel::decode`] as one pass of `hooks`.
+    fn decode_with_hooks(
+        &self,
+        input: DecodeInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.forward_cached_with_hooks(input.into(), state, options, Phase::Decode, hooks)
     }
 }
 
 #[cfg(test)]
 #[path = "decode_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "hooked_decode_tests.rs"]
+mod hooked_tests;

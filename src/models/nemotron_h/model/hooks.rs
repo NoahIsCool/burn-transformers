@@ -1,43 +1,55 @@
-//! Activation hooks and staged execution of the stateless Nemotron-H graph.
+//! Activation hooks and staged execution of complete Nemotron-H passes.
 //!
 //! # Activation points
 //!
 //! Every Nemotron-H block computes `x + Mixer(RMSNorm(x))` with exactly one
-//! mixer, so its points depend on the block kind. With `L = Layer::decoder(i)`
-//! (all hidden points are `[batch, token, channel]`):
+//! mixer, so its points depend on the block kind. With `L = Layer::decoder(i)`:
 //!
 //! | block | points between `L.residual_pre()` and `L.residual_post()` |
 //! | --- | --- |
-//! | Mamba-2 | `L.mixer_input()`, the points of [`NemotronMamba2::activation_points`], `L.mixer_output()` |
-//! | attention | `L.mixer_input()`, query, key, value, (scores, pattern), head context, `L.mixer_output()` |
-//! | dense MLP | `L.mlp_input()`, `L.mlp_pre_activation()`, `L.mlp_activation()`, `L.mlp_output()` |
-//! | sparse MoE | `L.mlp_input()`, the points of [`NemotronHMoe::activation_points`], `L.mlp_output()` |
+//! | Mamba-2 | `L.attention_norm_scale()`, `L.mixer_input()`, the points of [`NemotronMamba2::activation_points`], `L.mixer_output()` |
+//! | attention | `L.attention_norm_scale()`, `L.mixer_input()`, the points of [`GroupedQueryAttention::activation_points`], `L.mixer_output()` |
+//! | dense MLP | `L.mlp_norm_scale()`, `L.mlp_input()`, the points of [`DenseFeedForward::activation_points`], `L.mlp_output()` |
+//! | sparse MoE | `L.mlp_norm_scale()`, `L.mlp_input()`, the points of [`NemotronHMoe::activation_points`], `L.mlp_output()` |
 //!
 //! `mixer_*` are the crate's `attention.input`/`attention.output` points,
-//! used for every sequence mixer. Attention query/key/value and head-context
-//! points come from the shared attention module; scores and patterns appear
-//! only when the block's attention is configured with
-//! [`AttentionPrecisionMode::EagerFp32Softmax`], because backend kernels never
-//! materialize them. A Mamba-2 block shows what each token writes into its
+//! used for every sequence mixer. A Mamba-2 block shows what each token writes into its
 //! state, lets decay, and reads ([`Layer::recurrence`]). A MoE block shows its
 //! router, every selected expert, and the routed and shared branches before
-//! their sum. The stack adds `Stack::Decoder.embedding()` before block zero and
-//! `Stack::Decoder.final_norm()` after the last block.
+//! their sum. A block has one branch and therefore no `residual.mid`. The stack adds
+//! `Stack::Decoder.embedding()` before block zero, and
+//! `Stack::Decoder.final_norm_scale()` and `Stack::Decoder.final_norm()` after the last
+//! block.
 //!
-//! Hooks run on the stateless graph only. Cached prefill/decode and the MTP
-//! stage are separate execution paths and never invoke them.
+//! Attention lists its scores and its pattern whatever kernel is configured. A pass in
+//! which nothing reads them keeps the fused kernel, which never computes them.
+//!
+//! With a token mask, padded entries of every point that an action reads are zero and stay
+//! zero. The other points keep what the model computed there.
+//!
+//! Cached passes emit the same points for the tokens that they append; see
+//! [`HookedCausalLanguageModel`](crate::architecture::HookedCausalLanguageModel). The MTP
+//! stage and speculative decoding never run hooks or added layers.
+//!
+//! # Added layers
+//!
+//! [`NemotronHModel::components`] lists every block and its mixer. A consumer's own layer
+//! can replace or wrap each of them, in complete, staged, and cached passes; see
+//! [`ExtendedModel`](crate::extension::ExtendedModel).
 //!
 //! # Staged execution
 //!
 //! [`NemotronHModel::embed`], [`NemotronHModel::run_layers`], and
 //! [`NemotronHModel::normalize`] split the stateless stack at block
-//! boundaries, exchanging a [`HiddenState`]. Attention blocks honor the
-//! context's attention policies (custom connectivity and additive bias,
-//! intersected with padding and the sliding window). Mamba-2 blocks are
+//! boundaries, exchanging a [`HiddenState`]. An attention policy of the
+//! context takes the place of causality and of the experimental window in
+//! its block; padding stays hidden. Mamba-2 blocks are
 //! causal recurrences and reject non-default policies; dense and MoE blocks
 //! mix no tokens and ignore them. Token positions are carried for the shared
 //! context contract but do not enter Nemotron-H's position-free mathematics.
 //!
+//! [`DenseFeedForward::activation_points`]: crate::feed_forward::DenseFeedForward::activation_points
+//! [`GroupedQueryAttention::activation_points`]: crate::attention::GroupedQueryAttention::activation_points
 //! [`NemotronHMoe::activation_points`]: super::NemotronHMoe::activation_points
 //! [`NemotronMamba2::activation_points`]: super::NemotronMamba2::activation_points
 
@@ -48,66 +60,69 @@ use burn::tensor::backend::Backend;
 use crate::{
     CausalLmInput, CausalLmOutput, Error, ForwardOptions, Result,
     architecture::{HookedModel, StagedModel},
-    attention::AttentionPrecisionMode,
     experiment::{ExecutionContext, HiddenState},
-    intervention::{Hooks, Layer, PointInfo, Stack},
+    intervention::{Component, Hooks, Layer, Point, PointInfo, Stack},
     models::shared::{
         DeferredChecks, ImplicitPositions, InputContract, check_nonempty_mask, ensure_same_device,
+        hooked::{final_points, normalize_final},
+        padding::{padding_validity, run_padded},
+        patterns::{reject_nested_attentions, without_attention},
         validate_input,
     },
 };
 
 use super::{
-    BlockContext, BlockMixer, INPUT_NAMES, NemotronHForCausalLm, NemotronHModel, PARAMETERS,
+    BlockMixer, CompletePass, INPUT_NAMES, NemotronHBlock, NemotronHBlockType,
+    NemotronHForCausalLm, NemotronHModel, PARAMETERS, RouterLog,
 };
 
 impl<B: Backend> NemotronHModel<B> {
-    /// Lists every activation point of the stateless stack in emission order.
+    /// Lists every activation point in emission order, with the extents the model fixes.
     ///
-    /// See the module documentation for the points of each block kind.
+    /// Complete, staged, and cached passes emit the same points. See the module
+    /// documentation for those of each block kind.
     #[must_use]
     pub fn activation_points(&self) -> Vec<PointInfo> {
-        let mut points = vec![Stack::Decoder.embedding().info()];
+        let width = self.config.hidden_size;
+        let mut points = vec![Stack::Decoder.embedding().with_channels(width)];
         for (index, block) in self.layers.iter().enumerate() {
-            let layer = Layer::decoder(index);
-            points.push(layer.residual_pre().info());
-            match block.mixer() {
-                Ok(BlockMixer::Mamba2(mamba)) => {
-                    points.push(layer.mixer_input().info());
-                    points.extend(mamba.activation_points(layer.recurrence()));
-                    points.push(layer.mixer_output().info());
-                }
-                Ok(BlockMixer::Attention(attention)) => {
-                    let projected = layer.self_attention();
-                    points.extend([
-                        layer.mixer_input().info(),
-                        projected.query().info(),
-                        projected.key().info(),
-                        projected.value().info(),
-                    ]);
-                    if attention.precision_mode == AttentionPrecisionMode::EagerFp32Softmax {
-                        points.extend([projected.scores().info(), projected.pattern().info()]);
-                    }
-                    points.extend([projected.head_context().info(), layer.mixer_output().info()]);
-                }
-                Ok(BlockMixer::Mlp(_)) => points.extend([
-                    layer.mlp_input().info(),
-                    layer.mlp_pre_activation().info(),
-                    layer.mlp_activation().info(),
-                    layer.mlp_output().info(),
-                ]),
-                Ok(BlockMixer::Moe(moe)) => {
-                    points.push(layer.mlp_input().info());
-                    points.extend(moe.activation_points(layer));
-                    points.push(layer.mlp_output().info());
-                }
-                // An invalid topology fails when the block executes.
-                Err(_) => {}
-            }
-            points.push(layer.residual_post().info());
+            points.extend(block.activation_points(index));
         }
-        points.push(Stack::Decoder.final_norm().info());
+        points.extend(final_points(width));
         points
+    }
+
+    /// Lists the computations that a consumer's own layer can replace or wrap.
+    ///
+    /// These are every block and its mixer: the attention of a Mamba-2 or attention block,
+    /// and the MLP of a dense or sparse one. A layer that takes the place of a sequence
+    /// mixer keeps its own history; the decode state then holds nothing for that block that
+    /// anyone reads.
+    #[must_use]
+    pub fn components(&self) -> Vec<Component> {
+        let blocks = self.layers.iter().enumerate();
+        let of_block = |(index, block): (usize, &NemotronHBlock<B>)| {
+            let layer = Layer::decoder(index);
+            [layer.block(), block.component(layer)]
+        };
+        blocks.flat_map(of_block).collect()
+    }
+
+    /// Returns the attention pattern of every attention block, in order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::BackendCapability`] for a schedule without an attention block.
+    pub(super) fn attention_patterns(&self) -> Result<Vec<Point<4>>> {
+        let blocks = self.layers.iter().enumerate();
+        let patterns = blocks
+            .filter(|(_, block)| block.block_type == NemotronHBlockType::FullAttention)
+            .map(|(index, _)| Layer::decoder(index).self_attention().pattern())
+            .collect::<Vec<_>>();
+        if patterns.is_empty() {
+            return Err(without_attention("Nemotron-H"));
+        }
+        Ok(patterns)
     }
 
     /// Embeds tokens and resolves the execution context before block zero.
@@ -142,7 +157,10 @@ impl<B: Backend> NemotronHModel<B> {
         input: &CausalLmInput<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.embedding().info()], |hooks| {
+        let embedding = Stack::Decoder.embedding();
+        let points = vec![embedding.with_channels(self.config.hidden_size)];
+        let device = self.embed_tokens.weight.lazy_device();
+        run_padded(points, input.token_mask.clone(), &device, hooks, |hooks| {
             let mut state = self.embed(input)?;
             state.hidden = hooks.apply(Stack::Decoder.embedding(), state.hidden)?;
             Ok(state)
@@ -158,7 +176,7 @@ impl<B: Backend> NemotronHModel<B> {
     /// block cannot honor, or an override addressing a missing block; shape
     /// and device errors for an incompatible state; and execution errors.
     pub fn run_layers(&self, state: HiddenState<B>, range: Range<usize>) -> Result<HiddenState<B>> {
-        self.run_layers_inner(state, range, None)
+        self.run_layers_inner(state, range, &mut Hooks::new())
     }
 
     /// Runs a block range with actions addressed by the blocks' original indices.
@@ -183,8 +201,10 @@ impl<B: Backend> NemotronHModel<B> {
             .into_iter()
             .filter(|point| prefixes.iter().any(|prefix| point.name.starts_with(prefix)))
             .collect();
-        hooks.run(points, |hooks| {
-            self.run_layers_inner(state, range, Some(hooks))
+        let device = self.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.run_layers_inner(state, range, hooks)
         })
     }
 
@@ -193,7 +213,7 @@ impl<B: Backend> NemotronHModel<B> {
         &self,
         mut state: HiddenState<B>,
         range: Range<usize>,
-        mut hooks: Option<&mut Hooks<'_, B>>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
         self.validate_state(&state)?;
         state.validate_range(range.clone(), self.layers.len())?;
@@ -241,17 +261,14 @@ impl<B: Backend> NemotronHModel<B> {
                 _ => {}
             }
         }
+        let mut pass = CompletePass {
+            token_mask: state.context.token_mask.as_ref(),
+            attention_window: self.config.attention_window,
+            context: Some(&state.context),
+            routers: RouterLog::new(&ForwardOptions::default(), &self.layers),
+        };
         for index in range.clone() {
-            let policy = state.context.attention_for(Layer::decoder(index), true);
-            let context = BlockContext {
-                index,
-                token_mask: state.context.token_mask.as_ref(),
-                attention_window: self.config.attention_window,
-                policy: Some(&policy),
-            };
-            let (hidden, _) =
-                self.layers[index].forward(state.hidden, &context, hooks.as_deref_mut())?;
-            state.hidden = hidden;
+            state.hidden = self.layers[index].run(state.hidden, index, &mut pass, hooks)?;
         }
         state.next_layer = range.end;
         Ok(state)
@@ -264,7 +281,16 @@ impl<B: Backend> NemotronHModel<B> {
     /// Returns a configuration error for an already normalized state or a
     /// cursor beyond the stack, and the state-compatibility errors of
     /// [`Self::run_layers`].
-    pub fn normalize(&self, mut state: HiddenState<B>) -> Result<HiddenState<B>> {
+    pub fn normalize(&self, state: HiddenState<B>) -> Result<HiddenState<B>> {
+        self.normalize_inner(state, &mut Hooks::new())
+    }
+
+    /// Checks a state at a block boundary and applies the final norm with its points.
+    fn normalize_inner(
+        &self,
+        mut state: HiddenState<B>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<HiddenState<B>> {
         if state.normalized || state.next_layer > self.layers.len() {
             return Err(Error::configuration(
                 "nemotron_h.execution.normalize",
@@ -272,12 +298,12 @@ impl<B: Backend> NemotronHModel<B> {
             ));
         }
         self.validate_state(&state)?;
-        state.hidden = self.norm.forward(state.hidden);
+        state.hidden = normalize_final(&self.norm, state.hidden, hooks)?;
         state.normalized = true;
         Ok(state)
     }
 
-    /// Applies the final normalization with a scoped final-norm capture or edit.
+    /// Applies the final normalization in a scope of the norm's divisor and its result.
     ///
     /// # Errors
     ///
@@ -287,10 +313,11 @@ impl<B: Backend> NemotronHModel<B> {
         state: HiddenState<B>,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<HiddenState<B>> {
-        hooks.run(vec![Stack::Decoder.final_norm().info()], |hooks| {
-            let mut state = self.normalize(state)?;
-            state.hidden = hooks.apply(Stack::Decoder.final_norm(), state.hidden)?;
-            Ok(state)
+        let points = final_points(self.config.hidden_size).to_vec();
+        let device = self.embed_tokens.weight.lazy_device();
+        let mask = state.context.token_mask.clone();
+        run_padded(points, mask, &device, hooks, |hooks| {
+            self.normalize_inner(state, hooks)
         })
     }
 
@@ -333,36 +360,43 @@ impl<B: Backend> NemotronHModel<B> {
 }
 
 impl<B: Backend> NemotronHForCausalLm<B> {
-    /// Lists the stateless backbone's activation points in emission order.
-    ///
-    /// See the hooks module documentation for the points of each block kind.
+    /// Lists the activations of the backbone, see [`NemotronHModel::activation_points`].
     #[must_use]
     pub fn activation_points(&self) -> Vec<PointInfo> {
         self.model.activation_points()
     }
 
+    /// Lists the replaceable computations of the backbone, see [`NemotronHModel::components`].
+    #[must_use]
+    pub fn components(&self) -> Vec<Component> {
+        self.model.components()
+    }
+
     /// Runs the stateless forward pass while capturing or editing activations.
     ///
     /// Edits change every later activation, the returned hidden states, and
-    /// the logits, and remain in the autodiff graph. Unknown points fail
-    /// before the model runs.
+    /// the logits, and remain in the autodiff graph. With a token mask, padded entries of
+    /// every point that an action reads are zero and stay zero. Unknown points fail
+    /// before the model runs. Cached passes take hooks through
+    /// [`HookedCausalLanguageModel`](crate::architecture::HookedCausalLanguageModel).
     ///
     /// # Errors
     ///
-    /// Returns the errors of [`Self::forward`] and of the hook scope.
+    /// Returns the errors of [`Self::forward`] and of the hook scope, and
+    /// [`Error::BackendCapability`] for `options.attentions`: capture the
+    /// `attention.pattern` points instead.
     pub fn forward_with_hooks(
         &self,
         input: CausalLmInput<B>,
         options: &ForwardOptions,
         hooks: &mut Hooks<'_, B>,
     ) -> Result<CausalLmOutput<B>> {
-        hooks.run(self.activation_points(), |hooks| {
-            if options.attentions {
-                return Err(Error::BackendCapability(
-                    "Nemotron-H attention probability capture is not yet exposed".into(),
-                ));
-            }
-            let backbone = self.model.forward(&input, options, Some(hooks))?;
+        let device = self.model.embed_tokens.weight.lazy_device();
+        let mask = input.token_mask.as_ref();
+        let validity = padding_validity(|| self.activation_points(), mask, &device, hooks)?;
+        hooks.run_with_validity(self.activation_points(), validity, |hooks| {
+            reject_nested_attentions(options)?;
+            let backbone = self.model.forward(&input, options, hooks)?;
             self.finish_forward(&input, options, backbone)
         })
     }
@@ -377,6 +411,11 @@ impl<B: Backend> HookedModel<B> for NemotronHForCausalLm<B> {
     /// Delegates to [`NemotronHForCausalLm::activation_points`].
     fn activation_points(&self) -> Result<Vec<PointInfo>> {
         Ok(NemotronHForCausalLm::activation_points(self))
+    }
+
+    /// Lists every block and its mixer; see [`NemotronHModel::components`].
+    fn components(&self) -> Result<Vec<Component>> {
+        Ok(NemotronHForCausalLm::components(self))
     }
 
     /// Delegates to [`NemotronHForCausalLm::forward_with_hooks`].

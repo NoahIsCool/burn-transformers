@@ -18,7 +18,9 @@
 //!   (`prefix_rows`) are exact; `compact_row_plan` (the shared `row_maps`
 //!   under Qwen's field names) makes slot `k` gather valid column `c_k` and
 //!   padding slots `c_0` (or `0`), and restoration map `c_k` back to `k` and
-//!   every other column to the zero slot `N`; slot
+//!   every other column to the zero slot `N`; the columns that the hook
+//!   engine is told (`slot_columns`) are `c_i` in slot `i < n_b` and none in a
+//!   padding slot; slot
 //!   validity (`slot_validity`) is `i < n_b`; slot positions
 //!   (`slot_positions`) are `W_b + i`, with `None` exactly when one exceeds
 //!   `usize` or `i64`; the uniform-cursor test (`all_equal`) is exact; and

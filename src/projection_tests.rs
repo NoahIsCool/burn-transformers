@@ -338,7 +338,9 @@ fn borrowed_operands_describe_the_map() {
         .init::<B>(&Default::default());
     assert_eq!(lazy.weight.lazy_shape().to_vec(), [3, 4]);
     assert_eq!(ProjectionRef::from(&lazy).widths(), [4, 3]);
-    assert_eq!(Projection::from(lazy).widths(), [4, 3]);
+    let lazy = Projection::from(lazy);
+    assert_eq!(lazy.widths(), [4, 3]);
+    assert!(!lazy.weight.is_initialized(), "asking draws nothing");
 
     let half = plain::<B>([4, 3], true).map(&mut Cast(DType::F16));
     let borrowed = ProjectionRef::from(&half);

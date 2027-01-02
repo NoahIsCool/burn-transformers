@@ -1364,21 +1364,33 @@ fn chunked_prefill_is_differentiable() {
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config::with_cases(24))]
 
-    /// Every chunk width, block budget, grouping, and length agrees with the recurrence.
+    /// Every chunk width, block budget, grouping, and length agrees with the recurrence, whether
+    /// the decays follow from the steps or an experiment set them.
     #[test]
     fn block_scan_matches_recurrence_for_any_partition(
         sequence in 1usize..14,
         chunk_size in 1usize..6,
         grouping in 0usize..3,
         budget in 1usize..400,
+        cut in proptest::option::of(0usize..14),
     ) {
         let (heads, groups) = [(2, 1), (4, 2), (4, 4)][grouping];
         let (x, b, c, dt, a, d, initial) = scan_operands(1, sequence, heads, groups);
+        let decay = match cut {
+            None => StepDecay::Rates(a),
+            // Factors that no step gives, one of which cuts the state.
+            Some(cut) => {
+                let factors = waves([1, sequence, heads], 13.0, 0.45) + 0.55;
+                let cut = cut % sequence;
+                let zeros = Tensor::zeros([1, 1, heads], &Default::default());
+                StepDecay::Factors(factors.slice_assign([0..1, cut..cut + 1, 0..heads], zeros))
+            }
+        };
         let (expected, expected_state, _) = recurrent_scan(
-            x.clone(), b.clone(), c.clone(), dt.clone(), StepDecay::Rates(a.clone()), d.clone(), initial.clone(), false,
+            x.clone(), b.clone(), c.clone(), dt.clone(), decay.clone(), d.clone(), initial.clone(), false,
         ).unwrap();
         let (actual, state) = chunked_scan_with_budget(
-            x, b, c, dt, StepDecay::Rates(a), d, initial, chunk_size, budget,
+            x, b, c, dt, decay, d, initial, chunk_size, budget,
         ).unwrap();
         let actual = actual.into_data().to_vec::<f32>().unwrap();
         let expected = expected.into_data().to_vec::<f32>().unwrap();

@@ -252,6 +252,71 @@ fn eager_score_and_pattern_captures_preserve_reduced_precision_boundaries() {
     assert_eq!(hooks.get(&pattern).unwrap().dtype(), DType::F16);
 }
 
+/// In half precision hooks see F32 scores and probabilities, also beyond the F16 range.
+///
+/// The first channel of the queries and keys adds 160,000 to every product `q . k`, and the
+/// scale halves that; the other channels hold the differences.
+#[test]
+fn half_precision_matrices_are_shown_in_f32() {
+    use burn::module::Param;
+    let device = Default::default();
+    let states = |rows: [[f32; 4]; 3]| Tensor::<Flex, 2>::from_floats(rows, &device);
+    let query = states([[400., 1., 0., 0.], [400., 0., 2., 0.], [400., -1., 0., 1.]]);
+    let key = states([[400., 1., 0., 2.], [400., 0., 1., 0.], [400., 2., -1., 0.]]);
+    let value = states([[1., -1., 0.5, 0.], [0.25, 1., -0.5, 1.], [0., 0.5, 1., -1.]]);
+    let points = Layer::decoder(0).self_attention();
+    for dtype in [DType::F16, DType::BF16] {
+        let mut module = GroupedQueryAttentionConfig::new(4, 1, 1, 4)
+            .init::<Flex>(&device)
+            .unwrap();
+        let identity = Tensor::<Flex, 2>::eye(4, &device);
+        module.o_proj.weight = Param::from_tensor(identity.cast(dtype));
+        let heads = |states: &Tensor<Flex, 2>| states.clone().cast(dtype).unsqueeze::<4>();
+        let projection = || AttentionProjection {
+            query: heads(&query),
+            key: heads(&key),
+            value: heads(&value),
+            gate: None,
+        };
+        let (plain, fused) =
+            fused_audit::count(|| module.attend(projection(), None, None, false).unwrap());
+        assert_eq!(fused, 1);
+
+        let mut hooks = Hooks::new();
+        let scores = hooks.capture(points.scores());
+        let pattern = hooks.capture(points.pattern());
+        let (hooked, fused) = fused_audit::count(|| {
+            hooks.run(module.activation_points(points), |hooks| {
+                module.attend_with_hooks(projection(), None, None, false, points, hooks)
+            })
+        });
+        assert_eq!(fused, 0, "a requested matrix needs no fused kernel");
+        let hooked = hooked.unwrap();
+        assert_eq!((hooked.dtype(), plain.dtype()), (dtype, dtype));
+
+        let expected = (query.clone().matmul(key.clone().transpose()) / 2.0).unsqueeze::<4>();
+        let f16_max = f32::from(burn::tensor::f16::MAX);
+        assert!(expected.clone().min().into_scalar() > f16_max);
+        let scores = hooks.get(&scores).unwrap();
+        assert_eq!(scores.dtype(), DType::F32);
+        assert_eq!(scores.into_data(), expected.clone().into_data());
+        let expected = burn::tensor::activation::softmax(expected, 3);
+        let pattern = hooks.get(&pattern).unwrap();
+        assert_eq!(pattern.dtype(), DType::F32);
+        let near = Tolerance::rel_abs(1e-6, 1e-7);
+        (pattern.into_data()).assert_approx_eq::<f32>(&expected.clone().into_data(), near);
+
+        let expected = expected
+            .matmul(value.clone().unsqueeze())
+            .reshape([1, 3, 4]);
+        let unit = dtype.finfo().unwrap().epsilon as f32;
+        for output in [plain, hooked] {
+            let gap = (output.cast(DType::F32) - expected.clone()).abs().max();
+            assert!(gap.into_scalar() <= unit / 2.0 + 1e-6, "{dtype:?}");
+        }
+    }
+}
+
 /// A selected head ablation matches explicit context slicing followed by the output projection.
 #[test]
 fn selected_head_edit_matches_manual_context_ablation() {
@@ -568,16 +633,38 @@ fn structural_pattern_runs_without_hooks_and_is_visible_to_observers() {
     }
 }
 
+/// Attention with a changed pattern reads the edited queries, keys, and values.
+#[test]
+fn edited_projections_reach_attention_with_a_changed_pattern() {
+    let module = GroupedQueryAttentionConfig::new(4, 2, 1, 2)
+        .init::<Flex>(&Default::default())
+        .unwrap();
+    let points = Layer::decoder(0).self_attention();
+    let attend = |projection, hooks: &mut Hooks<'_, Flex>| {
+        let halved = |pattern| Ok(pattern * 0.5);
+        module.attend_with_pattern(projection, None, None, false, points, hooks, halved)
+    };
+    let mut edited = projection();
+    edited.query = edited.query * 2.0;
+    edited.key = edited.key * -0.5;
+    edited.value = edited.value + 1.0;
+    let expected = attend(edited, &mut Hooks::new()).unwrap();
+    let mut hooks = Hooks::new();
+    hooks.edit(points.query(), |query| query * 2.0);
+    hooks.edit(points.key(), |key| key * -0.5);
+    hooks.edit(points.value(), |value| value + 1.0);
+    let actual = hooks
+        .run(points.all(), |hooks| attend(projection(), hooks))
+        .unwrap();
+    assert_eq!(values(actual), values(expected));
+}
+
 /// Hooks that need no attention matrix leave the configured kernel in place, bit for bit.
-///
-/// In F16 the fused kernel rounds once and the eager graph after every product,
-/// so the comparison can tell them apart.
 #[test]
 fn hooks_away_from_the_matrix_keep_the_fused_kernel() {
     use burn::module::Param;
     let device = Default::default();
     let mut module = GroupedQueryAttentionConfig::new(64, 4, 4, 16)
-        .with_precision_mode(AttentionPrecisionMode::EagerFp32Softmax)
         .init::<Flex>(&device)
         .unwrap();
     module.o_proj.weight = Param::from_tensor(module.o_proj.weight.val().cast(DType::F16));
@@ -593,23 +680,19 @@ fn hooks_away_from_the_matrix_keep_the_fused_kernel() {
         value: heads(3),
         gate: None,
     };
-    let attend = |module: &GroupedQueryAttention<Flex>| {
-        let output = module.attend(projection(), None, None, true).unwrap();
-        values(output.cast(DType::F32))
-    };
-    let eager = attend(&module);
-    module.precision_mode = AttentionPrecisionMode::BackendDefault;
-    let fused = attend(&module);
-    assert_ne!(eager, fused, "the kernels agree bit for bit");
-
+    let plain = module.attend(projection(), None, None, true).unwrap();
     let points = Layer::decoder(0).self_attention();
     let mut hooks = Hooks::new();
     let query = hooks.capture(points.query());
     let context = hooks.capture(points.head_context());
-    let hooked = hooks.run(module.activation_points(points), |hooks| {
-        module.attend_with_hooks(projection(), None, None, true, points, hooks)
+    let (hooked, fused) = fused_audit::count(|| {
+        hooks.run(module.activation_points(points), |hooks| {
+            module.attend_with_hooks(projection(), None, None, true, points, hooks)
+        })
     });
-    assert_eq!(values(hooked.unwrap().cast(DType::F32)), fused);
+    assert_eq!(fused, 1);
+    let bits = |output: Tensor<Flex, 3>| values(output.cast(DType::F32));
+    assert_eq!(bits(hooked.unwrap()), bits(plain));
     let query = hooks.get(&query).unwrap();
     assert_eq!(
         values(query.cast(DType::F32)),
@@ -672,8 +755,8 @@ fn cached_passes_without_a_matrix_tell_its_shape() {
         assert_eq!((sink.dims(), sink.dtype()), ([1, 2, 1], DType::F32));
         for matrix in [scores, pattern] {
             let matrix = hooks.get(&matrix).unwrap();
-            assert_eq!((matrix.dims(), matrix.dtype()), ([1, 2, 1, 3], half));
-            let matrix = values(matrix.cast(DType::F32));
+            assert_eq!((matrix.dims(), matrix.dtype()), ([1, 2, 1, 3], DType::F32));
+            let matrix = values(matrix);
             assert_eq!(matrix.iter().any(|link| *link != 0.0), computed);
         }
     }

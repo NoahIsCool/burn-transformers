@@ -17,7 +17,8 @@
 //! prefix, another use NoPE layers, and T5 provide an additive relative bias
 //! without duplicating projection code. Backend-native attention is the default.
 //! Architectures whose pinned eager graphs materialize reduced-precision scores
-//! before an explicit F32 softmax can opt into that exact operation order.
+//! before an explicit F32 softmax can opt into that exact operation order; all others
+//! evaluate F16 and BF16 attention in F32 and round its output once.
 //!
 //! [`AttentionExecutionPolicy`] plans query chunks that bound every score-like
 //! plane; it is a storage bound, not a linear-time approximation, because each
@@ -46,12 +47,14 @@ mod dispatch;
 mod execution;
 mod geometry;
 mod grouping;
-mod heads;
+pub(crate) mod heads;
 mod mask;
 
 /// Largest position an integer tensor of a given dtype can hold (shared with cache masks).
 pub(crate) use mask::position_limit;
 mod plan;
+#[cfg(test)]
+pub(crate) mod point_checks;
 mod rules;
 mod widths;
 
@@ -66,8 +69,12 @@ use burn::{
 use connectivity::ExclusionPlan;
 pub use connectivity::{AttentionConnectivity, MaskGeometry, valid_token_ordinals};
 pub use differential::{DifferentialAttention, DifferentialAttentionConfig, depth_lambda_init};
-use dispatch::{Operands, causal_exclusion, default_scale, grouped_mix, scaled_scores};
-pub(crate) use dispatch::{dispatch_attention, eager_probabilities, zero_excluded};
+#[cfg(test)]
+pub(crate) use dispatch::fused_audit;
+use dispatch::{
+    Operands, causal_exclusion, default_scale, grouped_mix, scaled_scores, zero_excluded,
+};
+pub(crate) use dispatch::{dispatch_attention, eager_probabilities, emit_probabilities, widened};
 pub use dispatch::{grouped_query_attention, repeat_key_value};
 use mask::padding_plane;
 pub(crate) use mask::{bottom_right_causal_mask, union_exclusions};
@@ -158,22 +165,42 @@ pub enum QueryKeyNormScope {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AttentionPrecisionMode {
-    /// Delegate arithmetic and kernel selection to the active Burn backend.
+    /// Leave the choice of the kernel to the active Burn backend.
+    ///
+    /// F16 and BF16 queries, keys, and values are evaluated in F32, and only the
+    /// output is rounded, as in PyTorch's `scaled_dot_product_attention`. So a
+    /// score may exceed the F16 range.
     ///
     /// Fused kernels never materialize scores or probabilities. A call that
     /// must expose them, because a hook requests either point or a structural
-    /// pattern transform runs, evaluates the graph of [`Self::EagerFp32Softmax`]
-    /// instead; its results agree with the fused kernel's up to rounding.
-    /// Select [`Self::EagerFp32Softmax`] to run one graph with and without hooks.
+    /// pattern transform runs, forms both matrices, in F32 for F16 and BF16
+    /// operands. Its results agree with the fused kernel's up to the order of
+    /// the F32 sums.
     #[default]
     BackendDefault,
     /// Materialize scores in the query dtype, run softmax in F32, then cast back.
     ///
     /// This matches eager reference graphs that explicitly call an FP32 softmax
     /// on reduced-precision scores. It deliberately uses an `O(query * key)`
-    /// score tensor because flash kernels with strict-F32 QK accumulation omit
-    /// the observable reduced-precision boundary.
+    /// score tensor because kernels that keep scores in F32 omit the observable
+    /// reduced-precision boundary. A product `q . k` beyond the range of the
+    /// dtype is infinite, as in the reference: in F16 the published weights of
+    /// Pythia-160m and Qwen2-7B have such products.
     EagerFp32Softmax,
+}
+
+impl AttentionPrecisionMode {
+    /// Returns the dtype of the scores and probabilities over operands in `dtype`.
+    ///
+    /// It is that of the activations at [`AttentionPoints::scores`] and
+    /// [`AttentionPoints::pattern`].
+    #[must_use]
+    pub fn matrix_dtype(self, dtype: DType) -> DType {
+        match (self, dtype) {
+            (Self::BackendDefault, DType::F16 | DType::BF16) => DType::F32,
+            _ => dtype,
+        }
+    }
 }
 
 /// Configuration for full MHA, GQA, or MQA projections and attention dispatch.
@@ -789,11 +816,11 @@ impl<B: Backend> GroupedQueryAttention<B> {
     ///
     /// Scores are scaled and softcapped, before exclusion masks and additive
     /// bias, as `[batch, query_head, query_token, key_token]`. Patterns follow
-    /// softmax and the cast back to the query dtype. With attention sinks the
-    /// pattern excludes the dropped sink column, so its rows sum to
-    /// `1 - p_sink`. Requesting either point evaluates this call with the graph
-    /// of [`AttentionPrecisionMode::EagerFp32Softmax`], whatever mode is
-    /// configured, because fused kernels do not expose these intermediates. It
+    /// softmax. Both have the dtype [`AttentionPrecisionMode::matrix_dtype`]: F32
+    /// in an F16 or BF16 model, unless it runs the eager graph. With attention
+    /// sinks the pattern excludes the dropped sink column, so its rows sum to
+    /// `1 - p_sink`. Requesting either point makes this call form both matrices,
+    /// because fused kernels do not expose these intermediates. It
     /// materializes the full quadratic score plane; callers must provision
     /// memory for it.
     ///
@@ -893,10 +920,10 @@ impl<B: Backend> GroupedQueryAttention<B> {
     /// Exclusions are restored before user pattern captures and edits, so those
     /// actions observe the transformed weights actually used by this model.
     ///
-    /// The transform needs the weights, so every call evaluates the graph of
-    /// [`AttentionPrecisionMode::EagerFp32Softmax`] and materializes a full
-    /// score plane. Use it to implement altered attention mathematics in a
-    /// module, while retaining independent experimental hooks.
+    /// The transform needs the weights, so every call forms them and materializes a
+    /// full score plane. They have the dtype [`AttentionPrecisionMode::matrix_dtype`].
+    /// Use it to implement altered attention mathematics in a module, while retaining
+    /// independent experimental hooks.
     #[allow(clippy::too_many_arguments)]
     pub fn attend_with_pattern(
         &self,
@@ -925,8 +952,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
     ///
     /// Without a request for scores, patterns, or anything per head the configured
     /// kernel runs unchanged. Scores, patterns, and a structural transform
-    /// evaluate the eager graph and materialize
-    /// `[batch, query_head, query_token, key_token]` planes. Edits cannot
+    /// materialize `[batch, query_head, query_token, key_token]` planes. Edits cannot
     /// restore excluded links; excluded pattern entries remain zero.
     #[allow(clippy::too_many_arguments)]
     fn attend_with_transform(
@@ -980,8 +1006,8 @@ impl<B: Backend> GroupedQueryAttention<B> {
 
     /// Tells hooks the shapes of the activations that this call leaves out.
     ///
-    /// They are those that [`Self::materialized_context`] would emit: scores and
-    /// pattern in the dtype of the query, the sink probability in F32. The head
+    /// They are those that [`Self::materialized_context`] would emit: scores and pattern
+    /// in [`AttentionPrecisionMode::matrix_dtype`], the sink probability in F32. The head
     /// context and what follows it are left out as well unless `emits_context`.
     fn skip_points(
         &self,
@@ -993,8 +1019,9 @@ impl<B: Backend> GroupedQueryAttention<B> {
         let [batch, heads, queries, _] = projection.query.dims();
         let matrix = [batch, heads, queries, projection.key.dims()[2]];
         let (dtype, device) = (projection.query.dtype(), projection.query.device());
-        hooks.skip_point(points.scores(), matrix, dtype, &device)?;
-        hooks.skip_point(points.pattern(), matrix, dtype, &device)?;
+        let matrix_dtype = self.precision_mode.matrix_dtype(dtype);
+        hooks.skip_point(points.scores(), matrix, matrix_dtype, &device)?;
+        hooks.skip_point(points.pattern(), matrix, matrix_dtype, &device)?;
         if self.sinks.is_some() {
             let sink = [batch, heads, queries];
             hooks.skip_point(points.sink_probability(), sink, DType::F32, &device)?;
@@ -1016,7 +1043,10 @@ impl<B: Backend> GroupedQueryAttention<B> {
         dispatch::evaluate(operands, self.module_options(causal), self.precision_mode)
     }
 
-    /// Evaluates the eager graph while exposing scores and patterns to hooks.
+    /// Forms scores and patterns, and exposes them to hooks.
+    ///
+    /// Both have the dtype [`AttentionPrecisionMode::matrix_dtype`]; the context is
+    /// rounded to that of the operands.
     ///
     /// Scores and patterns are per query head even though the matmuls run on
     /// folded native KV heads. A structural transform runs before pattern
@@ -1030,6 +1060,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
         transform: Option<&mut PatternTransform<'_, B>>,
     ) -> Result<Tensor<B, 4>> {
         let geometry = operands.geometry()?;
+        let dtype = operands.query.dtype();
         let Operands {
             query,
             key,
@@ -1037,7 +1068,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
             mask,
             bias,
             sinks,
-        } = operands;
+        } = operands.for_matrices(self.precision_mode);
         let device = query.device();
         let scale = self.scale.unwrap_or_else(|| default_scale(self.head_dim));
         let scores = hooks.apply(
@@ -1057,7 +1088,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
         if has_sinks {
             hooks.apply_sink_probability(points, &pattern)?;
         }
-        Ok(grouped_mix(pattern, value))
+        Ok(grouped_mix(pattern, value).cast(dtype))
     }
 
     /// Applies the output gate and projection to per-head context `[batch, query_head, query, head_dim]`.
@@ -1093,7 +1124,7 @@ impl<B: Backend> GroupedQueryAttention<B> {
             context = context * hooks.apply(points.output_gate(), factor)?;
         }
         let output = operations::linear(join_heads(context.clone()), &self.o_proj)?;
-        self.emit_head_outputs(context, output, points, hooks)
+        heads::emit_head_outputs(&self.o_proj, context, output, points.head_output(), hooks)
     }
 
     /// Returns the learned sink logits, if this module has them.

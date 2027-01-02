@@ -12,7 +12,7 @@ use super::*;
 use crate::{
     attention::{AttentionPrecisionMode, GroupedQueryAttentionConfig, QueryKeyNormScope},
     checkpoint::quantization::SymmetricQuantization,
-    intervention::{Layer, PointInfo},
+    intervention::{KeyAxis, Layer, PassLayout, PointInfo, SequencePlan},
     models::shared::test_support::max_gap,
     projection::test_support::{adapter, matrix, packed},
 };
@@ -255,6 +255,38 @@ fn an_edited_output_changes_only_its_own_term() {
             );
         }
     }
+}
+
+/// A pass that computes the head contexts tells the shape of the outputs it leaves out.
+#[test]
+fn outputs_that_a_pass_leaves_out_keep_their_shape() {
+    let attention = attention::<Cpu>(|_| ());
+    let [heads, _, width] = SHAPE;
+    let mut hooks = Hooks::new();
+    let context = hooks.capture(points().head_context());
+    let padding = hooks.capture(points().head_output().token(3));
+    // The pass computes three of the four columns, and nobody reads an output of theirs.
+    let passes = hooks.run_passes(
+        attention.activation_points(points()),
+        SequencePlan::new(4),
+        |hooks| {
+            let layout = || Ok(PassLayout::dense(3, &[0, 0]));
+            hooks.run_pass(Vec::new, layout, |hooks| {
+                assert!(!hooks.needs_point(points().head_output().info()));
+                let projection = attention.project_self_with_hooks(states(), points(), hooks)?;
+                let keys = || Ok(KeyAxis::dense());
+                hooks.with_keys(keys, |hooks| {
+                    attention.attend_with_hooks(projection, None, None, true, points(), hooks)
+                })
+            })?;
+            hooks.skip_columns(1)
+        },
+    );
+    passes.unwrap();
+    assert_eq!(hooks.get(&context).unwrap().dims(), [2, heads, 4, width]);
+    let padding = hooks.get(&padding).unwrap();
+    assert_eq!(padding.dims(), [2, heads, 1, HIDDEN]);
+    assert!(values(padding).iter().all(|value| *value == 0.0));
 }
 
 /// The gate point is the factor of the head contexts; a factor of one removes the gate.
@@ -601,6 +633,83 @@ fn observe<'a, const D: usize>(
         }
         seen.borrow_mut().push(point.name.clone());
     });
+}
+
+/// Reads the shape and the row-major numbers of a capture.
+type Reader = Box<dyn Fn(&Hooks<'_, Cpu>) -> (Vec<usize>, Vec<f32>)>;
+
+/// Captures one token of a point of any rank.
+fn capture_token(hooks: &mut Hooks<'_, Cpu>, point: &PointInfo, token: usize) -> Reader {
+    /// Captures it at a point of known rank.
+    fn typed<const D: usize>(
+        hooks: &mut Hooks<'_, Cpu>,
+        point: &PointInfo,
+        token: usize,
+    ) -> Reader {
+        let point = Point::<D>::try_from(point.clone()).unwrap();
+        let capture = hooks.capture(point.token(token));
+        Box::new(move |hooks| {
+            let read = hooks.get(&capture).unwrap();
+            (read.dims().to_vec(), values(read))
+        })
+    }
+    match point.rank() {
+        3 => typed::<3>(hooks, point, token),
+        _ => typed::<4>(hooks, point, token),
+    }
+}
+
+/// A pass tells the shape of every point that it leaves out, whatever else it computes.
+///
+/// No row has a second token, so only the first pass can describe what a capture there looks
+/// like. That pass computes one other point at a time, and each needs another part of the
+/// layer.
+#[test]
+fn every_point_left_out_tells_its_shape() {
+    let mut layers = layers();
+    layers.push(attention(|config| config.attention_sinks = true));
+    for attention in layers {
+        let catalog = attention.activation_points(points());
+        let capture_second = |hooks: &mut Hooks<'_, Cpu>| {
+            let captures = catalog.iter().map(|point| capture_token(hooks, point, 1));
+            captures.collect::<Vec<_>>()
+        };
+        let mut complete = Hooks::new();
+        let computed = capture_second(&mut complete);
+        run(&attention, states().narrow(1, 0, 2), &mut complete).unwrap();
+        for wanted in &catalog {
+            let mut hooks = Hooks::new();
+            let first = capture_token(&mut hooks, wanted, 0);
+            let second = capture_second(&mut hooks);
+            hooks
+                .run_passes(catalog.clone(), SequencePlan::new(2), |hooks| {
+                    let layout = || Ok(PassLayout::dense(1, &[0; 2]));
+                    let _output = hooks.run_pass(Vec::new, layout, |hooks| {
+                        let hidden = states().narrow(1, 0, 1);
+                        let projection =
+                            attention.project_self_with_hooks(hidden, points(), hooks)?;
+                        let projection = projection.with_hooks(points(), hooks)?;
+                        let keys = || Ok(KeyAxis::dense());
+                        hooks.with_keys(keys, |hooks| {
+                            let points = points();
+                            attention.attend_cached_with_hooks(
+                                projection, None, None, true, points, hooks,
+                            )
+                        })
+                    })?;
+                    hooks.skip_columns(1)
+                })
+                .unwrap();
+            let (_, numbers) = first(&hooks);
+            assert!(numbers.iter().any(|number| *number != 0.0));
+            for (point, (second, computed)) in catalog.iter().zip(second.iter().zip(&computed)) {
+                let (shape, numbers) = second(&hooks);
+                let context = format!("{} beside {}", point.name, wanted.name);
+                assert_eq!(shape, computed(&complete).0, "{context}");
+                assert!(numbers.iter().all(|number| *number == 0.0), "{context}");
+            }
+        }
+    }
 }
 
 /// A state of the wrong width is refused as without hooks, before any action runs.

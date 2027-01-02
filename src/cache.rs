@@ -60,7 +60,7 @@ pub use tensor::{
     TensorCacheMark, TensorCacheResult, TensorDecodeState, TensorStepWrites, TokenAlignment,
 };
 pub(crate) use tensor::{
-    KvLayerPair, ResolvedCopy, RowFocus, StateDescription, host_data, lengths_after_copies,
-    resolve_copies,
+    KvLayerPair, KvRowPlan, ResolvedCopy, RowFocus, StateDescription, host_data,
+    lengths_after_copies, resolve_copies,
 };
 pub use transaction::{CacheMark, TransactionError, TransactionalCache};

@@ -4,7 +4,9 @@
 # artifacts are out of scope; RELEASE_GATES.md lists those hardware gates.
 #
 # Feature coverage:
-# - macOS lints `--all-features`, as AGENTS.md prescribes for an equipped host.
+# - macOS lints `--all-features`, as AGENTS.md prescribes for an equipped host,
+#   and every target again with `metal` as the only GPU backend: the tests of
+#   Metal's packed kernels are left out of a build that also has `rocm`.
 # - Linux lints every feature except `metal`, `kernel-tracing`, and
 #   `attention-kernel-tracing`, which select Apple's Metal API. `cuda` and
 #   `rocm` compile there without vendor toolkits: cudarc falls back to its
@@ -108,6 +110,9 @@ jobs:
       # #[cfg(test)] modules; the test profile lints those too.
       - name: Clippy on example tests
         run: cargo clippy --locked --examples --profile test ${{ matrix.features }} -- -D warnings
+      - name: Clippy with Metal alone
+        if: runner.os == 'macOS'
+        run: cargo clippy --locked --all-targets --features metal,tokenizers,chat-templates,autodiff,train -- -D warnings
       - name: Minimal feature sets
         if: runner.os == 'Linux'
         run: |

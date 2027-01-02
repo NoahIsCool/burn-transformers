@@ -8,8 +8,9 @@ use burn::{
 use crate::{
     DecodeState,
     architecture::TokenMask,
-    models::nemotron_h::model::tests::{
-        assert_relative_close, relative_difference, tiny_config, with_dt_bias,
+    models::nemotron_h::{
+        NemotronHBlockType,
+        model::tests::{assert_relative_close, relative_difference, tiny_config, with_dt_bias},
     },
 };
 
@@ -198,24 +199,6 @@ fn experimental_contract_public_rejections_preserve_nemotron_history() {
         assert_eq!(state.lengths(), &[2]);
         assert_eq!(contract_cache_snapshot(&state), baseline);
     }
-    let error = model
-        .decode(
-            DecodeInput {
-                token_ids: Tensor::from_ints([[3]], &device),
-                token_mask: None,
-                position_ids: None,
-            },
-            &mut state,
-            &ForwardOptions {
-                attentions: true,
-                ..Default::default()
-            },
-        )
-        .unwrap_err();
-    assert!(matches!(error, Error::BackendCapability(reason)
-        if reason == "Nemotron-H cached attention capture is unavailable"));
-    assert_eq!(state.lengths(), &[2]);
-    assert_eq!(contract_cache_snapshot(&state), baseline);
     let actual = model
         .decode(
             DecodeInput {

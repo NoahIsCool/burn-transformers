@@ -645,6 +645,19 @@ class ReleaseGateTests(unittest.TestCase):
                             self.assertIn("--locked", command)
                             self.assertIn("--offline", command)
 
+    def test_every_target_is_checked_with_each_accelerator_alone(self):
+        """Tests that need one GPU backend without another are compiled by some command."""
+
+        commands = GATES.command_plan("accelerator-compile", Path("/tmp/output"), "stable", "1.92.0", True)
+        checked = set()
+        for command in commands:
+            features = command[command.index("--features") + 1].split(",")
+            backend, = set(features) & set(GATES.ACCELERATORS)
+            self.assertIn("--no-default-features", command)
+            self.assertEqual("--all-targets" in command, "flex" in features)
+            checked.add((backend, "--all-targets" in command))
+        self.assertEqual(checked, {(backend, targets) for backend in GATES.ACCELERATORS for targets in (False, True)})
+
     def test_offline_advisory_limits_are_explicit(self):
         """Only the reviewed IDs are waived lockfile-wide; stale DBs still fail."""
 

@@ -28,6 +28,21 @@
 //! readable cache position unchanged (slots beyond the lengths may hold the
 //! abandoned write-ahead tokens, which nothing can read).
 //!
+//! # Hooks
+//!
+//! A cached pass runs the block of a complete pass (`block.rs`); only the mixers
+//! find their history elsewhere. It therefore emits the same points, and hooks
+//! address them as the caller knows them: tokens by input column and keys by
+//! cache position. Actions run on the pass's own tokens before the pass records
+//! them, so later passes read the keys, the values, and the recurrent state
+//! that the actions left behind. A failing action abandons the pass like any
+//! other error.
+//!
+//! A consumer's layer may run in the place of a mixer. The pass then records
+//! zero keys and values for that block, which nothing reads, or leaves its
+//! recurrent state as it is. The multi-token-prediction cache and the
+//! speculative decoder run no hooks and no added layers.
+//!
 //! # Speculative transactions
 //!
 //! Inside a transaction the step stages proposals instead of committing them.
@@ -44,24 +59,33 @@ use burn::tensor::{DType, Int, Tensor, backend::Backend};
 
 use crate::{
     CausalLanguageModel, CausalLmInput, CausalLmOutput, DecodeInput, Error, ForwardOptions, Result,
-    architecture::DecodeState as ArchitectureDecodeState,
+    architecture::{DecodeState as ArchitectureDecodeState, HookedCausalLanguageModel},
+    attention::GroupedQueryAttention,
     cache::{
         CacheConfig, DecodeStateError, KvCacheStorage, NativeKvCacheSpec, RecurrentStateSpec,
         RowCopy, TensorCacheError, TensorCacheMark, TensorDecodeState, TensorStepWrites,
     },
-    delta_net::{DeltaNetMode, GatedDeltaNetState},
+    delta_net::{DeltaNetMode, GatedDeltaNet, GatedDeltaNetSnapshots, GatedDeltaNetState},
+    intervention::{Hooks, Layer, Stack},
+    layout::insert_axis,
     models::shared::{
         DeferredChecks, EmptyRows, StatefulContract, StatefulRows, ensure_same_device,
-        implicit_position_ids, prepare_stateful_rows, select_hidden_with_last_columns,
-        session::forward_session_operations, validate_logits_selection,
+        hooked::normalize_final,
+        implicit_position_ids,
+        patterns::{reject_nested_attentions, with_attention_patterns},
+        prepare_stateful_rows, select_hidden_with_last_columns,
+        session::forward_session_operations,
+        validate_logits_selection,
     },
+    operations,
 };
 
 use super::{
-    INPUT_NAMES, Qwen3_5DecoderLayer, Qwen3_5ForCausalLm, Qwen3_5MtpPrediction, Qwen3_5TextModel,
+    INPUT_NAMES, Qwen3_5ForCausalLm, Qwen3_5MtpPrediction, Qwen3_5TextModel,
     batch::{
         CachedAttention, CompactBatch, ensure_cacheable_rotary_context, uncacheable_rotary_context,
     },
+    block::Mixers,
 };
 use crate::models::qwen3_5::{
     Qwen3_5LayerType, Qwen3_5TextConfig,
@@ -473,16 +497,31 @@ impl<B: Backend> CausalLanguageModel<B> for Qwen3_5ForCausalLm<B> {
         state: &mut Self::State,
         options: &ForwardOptions,
     ) -> Result<CausalLmOutput<B>> {
-        self.forward_with_decode_state(
-            CausalLmInput {
-                token_ids: input.token_ids,
-                token_mask: input.token_mask,
-                position_ids: input.position_ids,
-            },
-            state,
-            options,
-            StatefulPhase::Decode,
-        )
+        self.forward_with_decode_state(input.into(), state, options, StatefulPhase::Decode)
+    }
+}
+
+impl<B: Backend> HookedCausalLanguageModel<B> for Qwen3_5ForCausalLm<B> {
+    /// Runs [`CausalLanguageModel::prefill`] as one hook pass.
+    fn prefill_with_hooks(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.hooked_forward(input, state, options, StatefulPhase::Prefill, hooks)
+    }
+
+    /// Runs [`CausalLanguageModel::decode`] as one hook pass.
+    fn decode_with_hooks(
+        &self,
+        input: DecodeInput<B>,
+        state: &mut Self::State,
+        options: &ForwardOptions,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        self.hooked_forward(input.into(), state, options, StatefulPhase::Decode, hooks)
     }
 }
 
@@ -548,6 +587,7 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
     /// the accepted target pairs; drafting passes one pair per step whose
     /// hidden state is the previous MTP output, as the released runtime does.
     /// `step` selects the MTP layer `step mod mtp_num_hidden_layers`.
+    /// Hooks and added layers do not run here.
     pub fn forward_mtp_cached(
         &self,
         next_token_ids: Tensor<B, 2, Int>,
@@ -714,8 +754,8 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
         let layout = CompactBatch::new(&[(0..sequence).collect()], sequence, &[baseline], &device)?;
         let embedding = self.model.embed_tokens.forward(next_token_ids);
         let hidden = mtp.fuse(embedding, target_or_mtp_hidden)?;
-        let mut writes = state.tensors.mtp_step(&[sequence])?;
-        let mut attention = CachedAttention::new(
+        let writes = state.tensors.mtp_step(&[sequence])?;
+        let attention = CachedAttention::new(
             self.model.rope,
             evaluated_context,
             positions,
@@ -724,15 +764,19 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
             &writes,
             NATIVE_KV_GROUP,
         )?;
-        let hidden = mtp.layers[layer_index].cached_step(
-            hidden,
-            Qwen3_5LayerCache::FullAttention(layer_index),
-            &layout,
-            &mut state.tensors,
-            &mut writes,
-            Some(&mut attention),
-            DeltaStep::Terminal(DeltaNetMode::Recurrent),
-        )?;
+        let schedule = [Qwen3_5LayerCache::FullAttention(layer_index)];
+        let mut mixers = CachedMixers {
+            layout: &layout,
+            tensors: &mut state.tensors,
+            writes,
+            schedule: &schedule,
+            attention: Some(attention),
+            delta: DeltaStep::Terminal(DeltaNetMode::Recurrent),
+            recorded: vec![false],
+        };
+        // Without hooks, nobody sees that the head runs its block as number zero.
+        let hidden = mtp.layers[layer_index].run(hidden, 0, &mut mixers, &mut Hooks::new())?;
+        let writes = mixers.finish()?;
         let hidden = mtp.norm.forward(hidden);
         let logits = self.project_hidden(hidden.clone())?;
         state.tensors.publish_step(writes)?;
@@ -747,7 +791,7 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
     /// For prompt tokens `x_0..x_(L-1)` and target states `h_0..h_(L-1)`, the
     /// auxiliary cache receives exactly the shifted `L-1` pairs
     /// `(x_(i+1), h_i)`. Therefore its committed cursor is one behind the target
-    /// cursor at every speculative-cycle boundary.
+    /// cursor at every speculative-cycle boundary. Hooks and added layers do not run here.
     pub fn prefill_mtp_cache(
         &self,
         prompt_token_ids: Tensor<B, 2, Int>,
@@ -804,7 +848,9 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
     /// If row `b` has working length `W_b`, its `i`th valid implicit position
     /// is `W_b + i` and its full-attention query can see keys `j <= W_b + i`.
     /// Padded positions and every position of a row without valid tokens
-    /// return zeros and leave that row's cache untouched.
+    /// return zeros and leave that row's cache untouched. `options.attentions`
+    /// captures the pattern of every full-attention block over the cache
+    /// positions of the longest row.
     fn forward_with_decode_state(
         &self,
         input: CausalLmInput<B>,
@@ -812,14 +858,52 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
         options: &ForwardOptions,
         phase: StatefulPhase,
     ) -> Result<CausalLmOutput<B>> {
-        self.cached_forward(input, state, options, phase, false)
+        if !options.attentions {
+            return self.cached_forward(input, state, options, phase, false);
+        }
+        let patterns = self.model.attention_patterns()?;
+        let rows = self.check_call(&input, state, options, phase)?;
+        if rows.is_inactive() {
+            let device = state.tensors.device();
+            let mut output = self.inactive_output(&rows, options, options.hidden_states, device)?;
+            output.attentions = self.inactive_attentions(&rows, &state.tensors);
+            return Ok(output);
+        }
+        with_attention_patterns(patterns, options, |options, hooks| {
+            self.append_rows(&input, &rows, state, CachedCall::new(options, phase), hooks)
+        })
+    }
+
+    /// Evaluates one cached call as a pass of `hooks`.
+    ///
+    /// The pass belongs to the sequence that `hooks` is processing, if any, and is a
+    /// scope of its own otherwise. The columns of a call in which no row has a token
+    /// count as skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of the plain call, hook registration errors, a capability
+    /// error for `options.attentions`, and callback errors; all leave the state as it was.
+    fn hooked_forward(
+        &self,
+        input: CausalLmInput<B>,
+        state: &mut Qwen3_5DecodeState<B>,
+        options: &ForwardOptions,
+        phase: StatefulPhase,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        hooks.discard_results();
+        reject_nested_attentions(options)?;
+        let rows = self.check_call(&input, state, options, phase)?;
+        self.append_rows(&input, &rows, state, CachedCall::new(options, phase), hooks)
     }
 
     /// Runs one batched cached call; `keep_final_hidden` also returns the final states.
     ///
     /// `final_hidden_state` is filled when either `options.hidden_states` or
     /// `keep_final_hidden` is set; speculative verification uses the latter to
-    /// read every verified position's state without the per-layer trace.
+    /// read every verified position's state without the per-layer trace. Hooks do
+    /// not run here, and `options.attentions` is ignored.
     pub(super) fn cached_forward(
         &self,
         input: CausalLmInput<B>,
@@ -828,69 +912,77 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
         phase: StatefulPhase,
         keep_final_hidden: bool,
     ) -> Result<CausalLmOutput<B>> {
-        if options.attentions {
-            return Err(Error::BackendCapability(
-                "Qwen attention probability capture requires the reference attention path".into(),
-            ));
-        }
+        let rows = self.check_call(&input, state, options, phase)?;
+        let call = CachedCall {
+            keep_final: options.hidden_states || keep_final_hidden,
+            ..CachedCall::new(options, phase)
+        };
+        self.append_rows(&input, &rows, state, call, &mut Hooks::new())
+    }
+
+    /// Validates one call against the model, the state, and the options.
+    fn check_call(
+        &self,
+        input: &CausalLmInput<B>,
+        state: &Qwen3_5DecodeState<B>,
+        options: &ForwardOptions,
+        phase: StatefulPhase,
+    ) -> Result<StatefulRows> {
         state.validate_for_model(self)?;
-        let rows = prepare_stateful_input(self, &input, state, phase)?;
+        let rows = prepare_stateful_input(self, input, state, phase)?;
         validate_logits_selection(&options.logits, rows.sequence)?;
-        let keep_final = options.hidden_states || keep_final_hidden;
-        if rows.token_counts.iter().all(|&count| count == 0) {
+        Ok(rows)
+    }
+
+    /// Appends validated rows to the cache in one pass of `hooks` and publishes the step.
+    fn append_rows(
+        &self,
+        input: &CausalLmInput<B>,
+        rows: &StatefulRows,
+        state: &mut Qwen3_5DecodeState<B>,
+        call: CachedCall<'_>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<CausalLmOutput<B>> {
+        let device = state.tensors.device().clone();
+        if rows.is_inactive() {
             // Every row is finished: an exact no-op with zero outputs.
-            return self.inactive_output(&rows, options, keep_final, state.tensors.device());
+            hooks.skip_columns(rows.sequence)?;
+            return self.inactive_output(rows, call.options, call.keep_final, &device);
         }
         ensure_staging_room(
             &state.tensors,
             &rows.token_counts,
             state.layout.staging_capacity,
         )?;
-        let device = state.tensors.device().clone();
-        let layout = CompactBatch::new(
-            &rows.valid_indices,
-            rows.sequence,
-            state.tensors.working_lengths(),
-            &device,
+        let input = CompactInput::new(input, rows, state.tensors.working_lengths(), &device)?;
+        let layout = &input.layout;
+        let (output, writes) = hooks.run_pass(
+            || self.activation_points(),
+            || layout.pass_layout(&rows.valid_indices, &device),
+            |hooks| {
+                let pass = self.model.run_cached(&input, state, call, hooks)?;
+                let selected = layout.select(
+                    pass.hidden.clone(),
+                    &call.options.logits,
+                    rows.last_columns(),
+                )?;
+                let output = CausalLmOutput {
+                    logits: self.project_hidden(selected)?,
+                    final_hidden_state: call.keep_final.then(|| layout.restore(pass.hidden)),
+                    hidden_states: pass
+                        .hidden_states
+                        .into_iter()
+                        .map(|hidden| layout.restore(hidden))
+                        .collect(),
+                    attentions: Vec::new(),
+                    routers: Vec::new(),
+                    load_balancing_loss: None,
+                };
+                Ok((output, pass.writes))
+            },
         )?;
-        // Padding slots are evaluated (and discarded), so they carry token 0
-        // and position 0 instead of the caller's arbitrary sentinels.
-        let tokens = layout.compact(&input.token_ids, 0);
-        let positions = match &input.position_ids {
-            Some(positions) => layout.compact(positions, 0),
-            None => layout.cache_positions().clone(),
-        };
-        // Every active context is within the cacheable range, where rotary
-        // frequencies do not depend on the context, so the largest serves all
-        // rows (verified: the maximum active context, or one).
-        let context = call_rotary_context(&rows.token_counts, &rows.evaluated_contexts);
-        let pass = self.model.run_cached(
-            tokens,
-            positions,
-            context,
-            &layout,
-            &mut state.tensors,
-            &state.layout.schedule,
-            phase,
-            options.hidden_states,
-        )?;
-        let selected = layout.select(pass.hidden.clone(), &options.logits, rows.last_columns())?;
-        let logits = self.project_hidden(selected)?;
-        let final_hidden_state = keep_final.then(|| layout.restore(pass.hidden));
-        let hidden_states = pass
-            .hidden_states
-            .into_iter()
-            .map(|hidden| layout.restore(hidden))
-            .collect();
-        state.tensors.publish_step(pass.writes)?;
-        Ok(CausalLmOutput {
-            logits,
-            final_hidden_state,
-            hidden_states,
-            attentions: Vec::new(),
-            routers: Vec::new(),
-            load_balancing_loss: None,
-        })
+        state.tensors.publish_step(writes)?;
+        Ok(output)
     }
 
     /// Returns the zero outputs of a call in which no row appends a token.
@@ -924,6 +1016,92 @@ impl<B: Backend> Qwen3_5ForCausalLm<B> {
             load_balancing_loss: None,
         })
     }
+
+    /// Returns the zero attention probabilities of a call in which no row appends a token.
+    ///
+    /// Every full-attention block gets `[batch, head, token, position]`, as in any other
+    /// call, over the cache positions of the longest row.
+    fn inactive_attentions(
+        &self,
+        rows: &StatefulRows,
+        tensors: &TensorDecodeState<B>,
+    ) -> Vec<Tensor<B, 4>> {
+        let positions = tensors.working_lengths().iter().copied().max().unwrap_or(0);
+        let dtype = self.model.embed_tokens.weight.val().dtype();
+        let blocks = self.model.layers.iter();
+        blocks
+            .filter(|block| block.layer_type == Qwen3_5LayerType::FullAttention)
+            .filter_map(|block| block.self_attn.as_ref())
+            .map(|attention| {
+                let shape = [rows.batch, attention.query_heads, rows.sequence, positions];
+                let dtype = attention.precision_mode.matrix_dtype(dtype);
+                operations::zeros(shape, (tensors.device(), dtype))
+            })
+            .collect()
+    }
+}
+
+/// What one cached call was asked for.
+#[derive(Debug, Clone, Copy)]
+struct CachedCall<'o> {
+    /// Options of the caller.
+    options: &'o ForwardOptions,
+    /// Prefill or decode.
+    phase: StatefulPhase,
+    /// Whether to return the final hidden states.
+    keep_final: bool,
+}
+
+impl<'o> CachedCall<'o> {
+    /// Asks for what `options` name.
+    const fn new(options: &'o ForwardOptions, phase: StatefulPhase) -> Self {
+        Self {
+            options,
+            phase,
+            keep_final: options.hidden_states,
+        }
+    }
+}
+
+/// The input of one cached call, arranged as a compact block.
+struct CompactInput<B: Backend> {
+    /// Which slot holds which of the caller's columns.
+    layout: CompactBatch<B>,
+    /// Token IDs `[B, N]`.
+    tokens: Tensor<B, 2, Int>,
+    /// Rotary positions `[B, N]`: the caller's, or else the cache positions.
+    positions: Tensor<B, 2, Int>,
+    /// Largest rotary context that a row of the call evaluates.
+    context: usize,
+}
+
+impl<B: Backend> CompactInput<B> {
+    /// Arranges the validated `rows` of `input`, which append to `lengths` cached tokens.
+    fn new(
+        input: &CausalLmInput<B>,
+        rows: &StatefulRows,
+        lengths: &[usize],
+        device: &B::Device,
+    ) -> Result<Self> {
+        let layout = CompactBatch::new(&rows.valid_indices, rows.sequence, lengths, device)?;
+        // Padding slots are evaluated (and discarded), so they carry token 0
+        // and position 0 instead of the caller's arbitrary sentinels.
+        let tokens = layout.compact(&input.token_ids, 0);
+        let positions = match &input.position_ids {
+            Some(positions) => layout.compact(positions, 0),
+            None => layout.cache_positions().clone(),
+        };
+        // Every active context is within the cacheable range, where rotary
+        // frequencies do not depend on the context, so the largest serves all
+        // rows (verified: the maximum active context, or one).
+        let context = call_rotary_context(&rows.token_counts, &rows.evaluated_contexts);
+        Ok(Self {
+            layout,
+            tokens,
+            positions,
+            context,
+        })
+    }
 }
 
 /// Compact outputs and unpublished cache writes of one batched pass.
@@ -937,22 +1115,18 @@ struct CachedPass<B: Backend> {
 }
 
 impl<B: Backend> Qwen3_5TextModel<B> {
-    /// Runs every layer once over the compact batch and records its cache writes.
+    /// Runs every block once over the compact `input` and records its cache writes.
     ///
-    /// `tokens` and `positions` are compact `[B, N]` (see [`CompactBatch`]);
-    /// `context` is the largest evaluated rotary context of the call.
-    #[allow(clippy::too_many_arguments)]
+    /// Emits [`Self::activation_points`]. Nothing is published here.
     fn run_cached(
         &self,
-        tokens: Tensor<B, 2, Int>,
-        positions: Tensor<B, 2, Int>,
-        context: usize,
-        layout: &CompactBatch<B>,
-        tensors: &mut TensorDecodeState<B>,
-        schedule: &[Qwen3_5LayerCache],
-        phase: StatefulPhase,
-        retain_hidden_states: bool,
+        input: &CompactInput<B>,
+        state: &mut Qwen3_5DecodeState<B>,
+        call: CachedCall<'_>,
+        hooks: &mut Hooks<'_, B>,
     ) -> Result<CachedPass<B>> {
+        let Qwen3_5DecodeState { tensors, layout } = state;
+        let schedule = layout.schedule.as_slice();
         if schedule.len() != self.layers.len() {
             return Err(Error::Cache(format!(
                 "Qwen cache schedule has {} entries for {} model layers",
@@ -960,55 +1134,37 @@ impl<B: Backend> Qwen3_5TextModel<B> {
                 self.layers.len()
             )));
         }
-        let mut writes = tensors.step(layout.counts())?;
-        // A recurrence cannot be rewound, so a staged multi-token step keeps
-        // the state after every token for a later prefix commit.
-        let delta =
-            if tensors.has_active_transaction() && layout.counts().iter().any(|&count| count > 1) {
-                DeltaStep::Snapshots
-            } else {
-                DeltaStep::Terminal(phase.delta_mode())
-            };
-        let mut hidden = self.embed_tokens.forward(tokens);
-        let mut attention = schedule
+        let hidden = self.embed_tokens.forward(input.tokens.clone());
+        let mut hidden = hooks.apply(Stack::Decoder.embedding(), hidden)?;
+        let mut mixers = CachedMixers::new(tensors, schedule, &input.layout, call.phase)?;
+        if schedule
             .iter()
             .any(|slot| matches!(slot, Qwen3_5LayerCache::FullAttention(_)))
-            .then(|| {
-                CachedAttention::new(
-                    self.rope,
-                    context,
-                    positions,
-                    hidden.dtype(),
-                    tensors,
-                    &writes,
-                    NATIVE_KV_GROUP,
-                )
-            })
-            .transpose()?;
-        let mut hidden_states = Vec::with_capacity(if retain_hidden_states {
-            self.layers.len() + 2
-        } else {
-            0
-        });
-        if retain_hidden_states {
-            hidden_states.push(hidden.clone());
+        {
+            mixers.attention = Some(CachedAttention::new(
+                self.rope,
+                input.context,
+                input.positions.clone(),
+                hidden.dtype(),
+                mixers.tensors,
+                &mixers.writes,
+                NATIVE_KV_GROUP,
+            )?);
         }
-        for (layer, &slot) in self.layers.iter().zip(schedule) {
-            hidden = layer.cached_step(
-                hidden,
-                slot,
-                layout,
-                tensors,
-                &mut writes,
-                attention.as_mut(),
-                delta,
-            )?;
-            if retain_hidden_states {
+        let retain = call.options.hidden_states;
+        let mut hidden_states = Vec::new();
+        for (index, block) in self.layers.iter().enumerate() {
+            if retain {
                 hidden_states.push(hidden.clone());
             }
+            hidden = block.run(hidden, index, &mut mixers, hooks)?;
         }
-        hidden = self.norm.forward(hidden);
-        if retain_hidden_states {
+        if retain {
+            hidden_states.push(hidden.clone());
+        }
+        let writes = mixers.finish()?;
+        let hidden = normalize_final(&self.norm, hidden, hooks)?;
+        if retain {
             hidden_states.push(hidden.clone());
         }
         Ok(CachedPass {
@@ -1031,135 +1187,229 @@ enum DeltaStep {
     Snapshots,
 }
 
-impl<B: Backend> Qwen3_5DecoderLayer<B> {
-    /// Evaluates one residual block over the compact batch against its cache slot.
+/// The mixers of a cached pass, whose rows continue from their history in a decode state.
+///
+/// Blocks run over the compact batch and record what they add to the cache. Nothing is
+/// published here: [`Self::finish`] hands the records to the caller.
+struct CachedMixers<'a, B: Backend> {
+    /// Compact layout of the pass.
+    layout: &'a CompactBatch<B>,
+    /// Tensors of the decode state; only this pass writes them.
+    tensors: &'a mut TensorDecodeState<B>,
+    /// Records of the pass.
+    writes: TensorStepWrites<B>,
+    /// Cache slot of every block.
+    schedule: &'a [Qwen3_5LayerCache],
+    /// What the full-attention blocks share; `None` in a pass without one.
+    attention: Option<CachedAttention<B>>,
+    /// How DeltaNet blocks evolve and record their state.
+    delta: DeltaStep,
+    /// Whether each block has run its mixer, and so has recorded what it adds.
+    recorded: Vec<bool>,
+}
+
+impl<'a, B: Backend> CachedMixers<'a, B> {
+    /// Starts a pass that appends the compact `layout` to `tensors`, still without attention.
     ///
-    /// Full attention needs the step's [`CachedAttention`]; DeltaNet reads every
-    /// row's working state and records the update as `delta` prescribes.
-    #[allow(clippy::too_many_arguments)]
-    fn cached_step(
-        &self,
-        hidden: Tensor<B, 3>,
-        slot: Qwen3_5LayerCache,
-        layout: &CompactBatch<B>,
-        tensors: &mut TensorDecodeState<B>,
-        writes: &mut TensorStepWrites<B>,
-        attention: Option<&mut CachedAttention<B>>,
-        delta: DeltaStep,
-    ) -> Result<Tensor<B, 3>> {
-        if slot.layer_type() != self.layer_type {
-            return Err(Error::Cache(format!(
-                "Qwen layer type {:?} was mapped to incompatible cache slot {slot:?}",
-                self.layer_type
-            )));
-        }
-        let residual = hidden.clone();
-        let normalized = self.input_layernorm.forward(hidden);
-        let mixed = match slot {
-            Qwen3_5LayerCache::FullAttention(cache_layer) => {
-                let module = self.self_attn.as_ref().ok_or_else(|| {
-                    Error::Checkpoint("Qwen full-attention layer has no attention module".into())
-                })?;
-                let attention = attention.ok_or_else(|| {
-                    Error::Cache("Qwen full-attention layer has no cached attention step".into())
-                })?;
-                attention.attend(
-                    module,
-                    normalized,
-                    cache_layer,
-                    None,
-                    layout,
-                    tensors,
-                    writes,
-                )?
-            }
-            Qwen3_5LayerCache::DeltaNet(cache_layer) => {
-                self.delta_step(normalized, cache_layer, layout, tensors, writes, delta)?
-            }
+    /// # Errors
+    ///
+    /// Returns a cache error for another number of rows than `tensors` has.
+    fn new(
+        tensors: &'a mut TensorDecodeState<B>,
+        schedule: &'a [Qwen3_5LayerCache],
+        layout: &'a CompactBatch<B>,
+        phase: StatefulPhase,
+    ) -> Result<Self> {
+        // A recurrence cannot be rewound, so a staged multi-token step keeps
+        // the state after every token for a later prefix commit.
+        let several = layout.counts().iter().any(|&count| count > 1);
+        let delta = if tensors.has_active_transaction() && several {
+            DeltaStep::Snapshots
+        } else {
+            DeltaStep::Terminal(phase.delta_mode())
         };
-        finish_residual(self, residual, mixed)
+        Ok(Self {
+            layout,
+            writes: tensors.step(layout.counts())?,
+            tensors,
+            schedule,
+            attention: None,
+            delta,
+            recorded: vec![false; schedule.len()],
+        })
     }
 
-    /// Runs the DeltaNet mixer over the batch and records its new states.
+    /// Returns the cache layer of block `index`, whose mixer has the given type.
     ///
-    /// Padding slots are masked, so they neither update the matrix nor enter
-    /// the convolution history, and inactive rows keep their state.
-    fn delta_step(
-        &self,
-        normalized: Tensor<B, 3>,
-        cache_layer: usize,
-        layout: &CompactBatch<B>,
-        tensors: &TensorDecodeState<B>,
-        writes: &mut TensorStepWrites<B>,
-        delta: DeltaStep,
-    ) -> Result<Tensor<B, 3>> {
-        let module = self
-            .linear_attn
-            .as_ref()
-            .ok_or_else(|| Error::Checkpoint("Qwen linear layer has no DeltaNet module".into()))?;
-        let read = tensors
-            .main()
-            .recurrent(RECURRENT_GROUP)?
-            .read_working_batch(cache_layer)?;
-        let mut state = GatedDeltaNetState {
+    /// # Errors
+    ///
+    /// Returns a cache error for a block without a slot or with one of the other type.
+    fn cache_layer(&self, index: usize, mixer: Qwen3_5LayerType) -> Result<usize> {
+        let slot = self.schedule.get(index).copied().ok_or_else(|| {
+            Error::Cache(format!("Qwen cache schedule has no slot for layer {index}"))
+        })?;
+        if slot.layer_type() != mixer {
+            return Err(Error::Cache(format!(
+                "Qwen layer type {mixer:?} was mapped to incompatible cache slot {slot:?}"
+            )));
+        }
+        Ok(slot.group_layer())
+    }
+
+    /// Reads the state that every row's recurrence continues from.
+    fn recurrent_state(&self, cache_layer: usize) -> Result<GatedDeltaNetState<B>> {
+        let bank = self.tensors.main().recurrent(RECURRENT_GROUP)?;
+        let read = bank.read_working_batch(cache_layer)?;
+        Ok(GatedDeltaNetState {
             convolution: read.convolution().clone(),
             recurrent: read.matrix().clone(),
-        };
-        let mask = layout.token_mask();
-        match delta {
-            DeltaStep::Terminal(mode) => {
-                let mixed =
-                    module.forward_with_state(normalized, mask.as_ref(), &mut state, mode)?;
-                writes.push_recurrent_batch(
-                    RECURRENT_GROUP,
-                    cache_layer,
-                    state.recurrent,
-                    state.convolution,
-                );
-                Ok(mixed)
+        })
+    }
+
+    /// Records the state after the last token of every row.
+    fn record_state(&mut self, cache_layer: usize, state: GatedDeltaNetState<B>) {
+        self.writes.push_recurrent_batch(
+            RECURRENT_GROUP,
+            cache_layer,
+            state.recurrent,
+            state.convolution,
+        );
+    }
+
+    /// Records the state after each token of every row.
+    ///
+    /// Row `b`'s tokens are slots `0..n_b`, so its snapshots are too.
+    fn record_snapshots(&mut self, cache_layer: usize, snapshots: &GatedDeltaNetSnapshots<B>) {
+        for (row, &count) in self.layout.counts().iter().enumerate() {
+            if count == 0 {
+                continue;
             }
-            DeltaStep::Snapshots => {
-                let (mixed, snapshots) =
-                    module.forward_with_snapshots(normalized, mask.as_ref(), &mut state)?;
-                // Row b's tokens are slots 0..n_b, so its snapshots are too.
-                for (row, &count) in layout.counts().iter().enumerate() {
-                    if count == 0 {
-                        continue;
-                    }
-                    writes.push_recurrent_row_snapshots(
-                        RECURRENT_GROUP,
-                        cache_layer,
-                        row,
-                        snapshots
-                            .recurrent
-                            .clone()
-                            .narrow(0, row, 1)
-                            .narrow(1, 0, count),
-                        snapshots
-                            .convolution
-                            .clone()
-                            .narrow(0, row, 1)
-                            .narrow(1, 0, count),
-                    );
+            let (matrices, convolutions) = (&snapshots.recurrent, &snapshots.convolution);
+            self.writes.push_recurrent_row_snapshots(
+                RECURRENT_GROUP,
+                cache_layer,
+                row,
+                matrices.clone().narrow(0, row, 1).narrow(1, 0, count),
+                convolutions.clone().narrow(0, row, 1).narrow(1, 0, count),
+            );
+        }
+    }
+
+    /// Returns the records of all blocks, publishable as one step.
+    ///
+    /// Every layer of a decode state holds the same tokens. A block whose mixer an added
+    /// layer replaced has recorded none, so this records zero keys and values for it, which
+    /// nothing reads, or a recurrent state that its tokens left as it was. A decode state of
+    /// an extended model works only with the same replacements.
+    ///
+    /// # Errors
+    ///
+    /// Returns cache errors for a state without the group of such a block.
+    fn finish(mut self) -> Result<TensorStepWrites<B>> {
+        let [batch, slots] = self.layout.cache_positions().dims();
+        for (index, slot) in self.schedule.iter().enumerate() {
+            if self.recorded[index] {
+                continue;
+            }
+            match *slot {
+                Qwen3_5LayerCache::FullAttention(layer) => {
+                    let spec = self.tensors.main().native_kv(NATIVE_KV_GROUP)?.spec();
+                    let shape = [batch, spec.key_value_heads(), slots, spec.head_dimension()];
+                    let zeros = Tensor::zeros(shape, (self.tensors.device(), spec.dtype()));
+                    self.writes
+                        .push_kv_batch(NATIVE_KV_GROUP, layer, zeros.clone(), zeros);
                 }
-                Ok(mixed)
+                Qwen3_5LayerCache::DeltaNet(layer) => {
+                    let state = self.recurrent_state(layer)?;
+                    match self.delta {
+                        DeltaStep::Terminal(_) => self.record_state(layer, state),
+                        DeltaStep::Snapshots => {
+                            let repeated = unchanged_snapshots(state, slots);
+                            self.record_snapshots(layer, &repeated);
+                        }
+                    }
+                }
             }
         }
+        Ok(self.writes)
     }
 }
 
-/// Applies the post-mixer residual and pre-normalized SwiGLU sublayer.
-fn finish_residual<B: Backend>(
-    layer: &Qwen3_5DecoderLayer<B>,
-    residual: Tensor<B, 3>,
-    mixed: Tensor<B, 3>,
-) -> Result<Tensor<B, 3>> {
-    let hidden = residual + mixed;
-    let residual = hidden.clone();
-    Ok(residual
-        + layer
-            .mlp
-            .forward(layer.post_attention_layernorm.forward(hidden))?)
+impl<B: Backend> Mixers<B> for CachedMixers<'_, B> {
+    /// Continues every row's recurrence and records its new state.
+    ///
+    /// Padding slots are masked, so they neither update the matrix nor enter
+    /// the convolution history, and inactive rows keep their state.
+    fn recur(
+        &mut self,
+        index: usize,
+        mixer: &GatedDeltaNet<B>,
+        input: Tensor<B, 3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let cache_layer = self.cache_layer(index, Qwen3_5LayerType::LinearAttention)?;
+        let points = Layer::decoder(index).recurrence();
+        let mut state = self.recurrent_state(cache_layer)?;
+        let mask = self.layout.token_mask();
+        let mask = mask.as_ref();
+        let mixed = match self.delta {
+            DeltaStep::Terminal(mode) => {
+                let mixed = mixer
+                    .forward_with_state_and_hooks(input, mask, &mut state, mode, points, hooks)?;
+                self.record_state(cache_layer, state);
+                mixed
+            }
+            DeltaStep::Snapshots => {
+                let (mixed, snapshots) = mixer
+                    .forward_with_snapshots_and_hooks(input, mask, &mut state, points, hooks)?;
+                self.record_snapshots(cache_layer, &snapshots);
+                mixed
+            }
+        };
+        self.recorded[index] = true;
+        Ok(mixed)
+    }
+
+    /// Attends over every row's cached keys and its own, which this writes into the cache.
+    fn attend(
+        &mut self,
+        index: usize,
+        attention: &GroupedQueryAttention<B>,
+        input: Tensor<B, 3>,
+        hooks: &mut Hooks<'_, B>,
+    ) -> Result<Tensor<B, 3>> {
+        let cache_layer = self.cache_layer(index, Qwen3_5LayerType::FullAttention)?;
+        let shared = self.attention.as_mut().ok_or_else(|| {
+            Error::Cache("Qwen full-attention layer has no cached attention step".into())
+        })?;
+        let mixed = shared.attend_with_hooks(
+            attention,
+            input,
+            cache_layer,
+            self.layout,
+            self.tensors,
+            &mut self.writes,
+            Layer::decoder(index).self_attention(),
+            hooks,
+        )?;
+        self.recorded[index] = true;
+        Ok(mixed)
+    }
+}
+
+/// Repeats a state for each of `tokens` tokens, none of which changed it.
+fn unchanged_snapshots<B: Backend>(
+    state: GatedDeltaNetState<B>,
+    tokens: usize,
+) -> GatedDeltaNetSnapshots<B> {
+    let [batch, heads, rows, columns] = state.recurrent.dims();
+    let [_, channels, width] = state.convolution.dims();
+    GatedDeltaNetSnapshots {
+        recurrent: insert_axis::<B, 4, 5, _>(state.recurrent, 1)
+            .expand([batch, tokens, heads, rows, columns]),
+        convolution: insert_axis::<B, 3, 4, _>(state.convolution, 1)
+            .expand([batch, tokens, channels, width]),
+    }
 }
 
 /// Builds the model-layer mapping and homogeneous cache specifications.
@@ -1168,6 +1418,13 @@ fn finish_residual<B: Backend>(
 /// never evicts, so a proposal can sit in its final slot and every layer reads
 /// history plus proposals through one view. Only the DeltaNet group allocates
 /// separate per-token snapshot buffers.
+///
+/// # Errors
+///
+/// Returns [`Error::BackendCapability`] for a model whose blocks do not share the family's
+/// geometry. That includes a full-attention block with a rotary configuration of its own in
+/// [`Qwen3_5TextModel::layer_rope`]: a cached pass rotates the queries and keys of all blocks
+/// with one table, that of [`Qwen3_5TextModel::rope`].
 fn cache_layout<B: Backend>(
     model: &Qwen3_5ForCausalLm<B>,
     staging_capacity: usize,
@@ -1175,6 +1432,16 @@ fn cache_layout<B: Backend>(
     if !model.model.supports_family_cache {
         return Err(Error::BackendCapability(
             "editable Qwen recipe backbones use stateless execution; cached family decoding requires Qwen3_5ForCausalLm::init with an unchanged family configuration".into(),
+        ));
+    }
+    let backbone = &model.model;
+    let ropes = (0..backbone.layers.len()).map(|index| backbone.layer_rope.get(index));
+    let shares_rope = backbone.layers.iter().zip(ropes).all(|(block, rope)| {
+        block.layer_type != Qwen3_5LayerType::FullAttention || rope == Some(&backbone.rope)
+    });
+    if !shares_rope {
+        return Err(Error::BackendCapability(
+            "cached Qwen passes rotate every block with `rope`, but `layer_rope` has something else for one of them; use stateless passes".into(),
         ));
     }
     let layer_types: Vec<Qwen3_5LayerType> = model
@@ -1360,3 +1627,7 @@ mod tests;
 #[cfg(test)]
 #[path = "per_row_tests.rs"]
 mod per_row_tests;
+
+#[cfg(test)]
+#[path = "hooked_decode_tests.rs"]
+mod hooked_decode_tests;

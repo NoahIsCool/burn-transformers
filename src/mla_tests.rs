@@ -4,7 +4,9 @@ use burn::{
     backend::Flex,
     module::Param,
     tensor::{
-        Bool, DType, Int, Tensor, TensorData, Tolerance, activation::softmax, backend::BackendTypes,
+        Bool, DType, Int, Tensor, TensorData, Tolerance,
+        activation::softmax,
+        backend::{Backend, BackendTypes},
     },
 };
 
@@ -15,6 +17,82 @@ use crate::projection::test_support::{adapter, pack_rows};
 
 /// Deterministic F32 CPU backend for latent-attention projections and scalar references.
 type TestBackend = Flex<f32, i32>;
+
+/// What one kernel call returned, with the probabilities that it emitted.
+#[derive(Debug)]
+struct Mixed {
+    /// Output of the layer, `[batch, query, hidden]`.
+    hidden_state: Tensor<TestBackend, 3>,
+    /// Attention probabilities, `[batch, head, query, key]`.
+    probabilities: Tensor<TestBackend, 4>,
+}
+
+/// Runs `kernel` in a scope of its own and captures its pattern.
+fn mixed(
+    mla: &MultiLatentAttention<TestBackend>,
+    kernel: impl FnOnce(AttentionPoints, &mut Hooks<'_, TestBackend>) -> Result<Tensor<TestBackend, 3>>,
+) -> Result<Mixed> {
+    let points = Layer::decoder(0).self_attention();
+    let mut hooks = Hooks::new();
+    let pattern = hooks.capture(points.pattern());
+    let hidden_state = hooks.run(mla.attention_points(points), |hooks| kernel(points, hooks))?;
+    Ok(Mixed {
+        hidden_state,
+        probabilities: hooks.get(&pattern)?,
+    })
+}
+
+/// Evaluates the reference equations on one complete plane, over any compressed history.
+///
+/// This is the oracle of the bounded and of the absorbed kernel.
+fn reference(
+    mla: &MultiLatentAttention<TestBackend>,
+    projection: &MlaProjection<TestBackend>,
+    latents: Tensor<TestBackend, 3>,
+    rotary: Tensor<TestBackend, 4>,
+    mask: Option<Tensor<TestBackend, 4, Bool>>,
+) -> Result<Mixed> {
+    let projection = MlaProjection {
+        normalized_latent: latents,
+        rotated_key: rotary,
+        ..projection.clone()
+    };
+    mixed(mla, |points, hooks| {
+        mla.attend_with_hooks(projection, mask, None, false, points, hooks)
+    })
+}
+
+/// Runs the bounded kernel over a compressed history without hooks.
+fn bounded<B: Backend>(
+    mla: &MultiLatentAttention<B>,
+    projection: &MlaProjection<B>,
+    latents: Tensor<B, 3>,
+    rotary: Tensor<B, 4>,
+    visibility: &PositionalVisibility<B>,
+    policy: AttentionExecutionPolicy,
+) -> Result<Tensor<B, 3>> {
+    mla.mix_unabsorbed(
+        projection,
+        MlaHistory::Latents { latents, rotary },
+        visibility,
+        policy,
+        Layer::decoder(0).self_attention(),
+        &mut Hooks::new(),
+    )
+}
+
+/// Runs the absorbed kernel over a compressed history.
+fn absorbed(
+    mla: &MultiLatentAttention<TestBackend>,
+    projection: &MlaProjection<TestBackend>,
+    latents: Tensor<TestBackend, 3>,
+    rotary: Tensor<TestBackend, 4>,
+    mask: Option<Tensor<TestBackend, 4, Bool>>,
+) -> Result<Mixed> {
+    mixed(mla, |points, hooks| {
+        mla.mix_absorbed(projection, latents, rotary, mask, points, hooks)
+    })
+}
 
 /// Creates deterministic non-zero MLA parameters for path-equivalence tests.
 fn deterministic_mla(
@@ -105,36 +183,30 @@ fn absorbed_attention_matches_reference_unabsorbed_path() {
             3,
         )
         .unwrap();
-    let reference = mla
-        .mix_unabsorbed(
-            &projection,
-            projection.normalized_latent.clone(),
-            projection.rotated_key.clone(),
-            None,
-            true,
-        )
-        .unwrap();
-    let absorbed = mla
-        .mix_absorbed(
-            &projection,
-            projection.normalized_latent.clone(),
-            projection.rotated_key.clone(),
-            None,
-            true,
-        )
-        .unwrap();
+    let reference = reference(
+        &mla,
+        &projection,
+        projection.normalized_latent.clone(),
+        projection.rotated_key.clone(),
+        None,
+    )
+    .unwrap();
+    let absorbed = absorbed(
+        &mla,
+        &projection,
+        projection.normalized_latent.clone(),
+        projection.rotated_key.clone(),
+        None,
+    )
+    .unwrap();
     absorbed.hidden_state.into_data().assert_approx_eq::<f32>(
         &reference.hidden_state.into_data(),
         Tolerance::absolute(1e-5),
     );
-    absorbed
-        .probabilities
-        .unwrap()
-        .into_data()
-        .assert_approx_eq::<f32>(
-            &reference.probabilities.unwrap().into_data(),
-            Tolerance::absolute(1e-5),
-        );
+    absorbed.probabilities.into_data().assert_approx_eq::<f32>(
+        &reference.probabilities.into_data(),
+        Tolerance::absolute(1e-5),
+    );
 }
 
 /// Absorbed decode includes adapters of the K/V expansion, whose matrix it splits by head.
@@ -157,25 +229,24 @@ fn absorbed_attention_includes_expansion_adapters() {
         adapter("style", [5, 2, 14], 0.1, 1.0),
         adapter("tone", [5, 1, 14], -0.2, 2.0),
     ];
-    let absorbed = |mla: &MultiLatentAttention<TestBackend>| {
-        mla.mix_absorbed(
+    let run = |mla: &MultiLatentAttention<TestBackend>| {
+        absorbed(
+            mla,
             &history,
             history.normalized_latent.clone(),
             history.rotated_key.clone(),
             None,
-            true,
         )
     };
-    let expected = mla
-        .mix_unabsorbed(
-            &history,
-            history.normalized_latent.clone(),
-            history.rotated_key.clone(),
-            None,
-            true,
-        )
-        .unwrap();
-    let actual = absorbed(&mla).unwrap();
+    let expected = reference(
+        &mla,
+        &history,
+        history.normalized_latent.clone(),
+        history.rotated_key.clone(),
+        None,
+    )
+    .unwrap();
+    let actual = run(&mla).unwrap();
     let tolerance = Tolerance::<f32>::absolute(1e-5);
     actual
         .hidden_state
@@ -183,19 +254,18 @@ fn absorbed_attention_includes_expansion_adapters() {
         .assert_approx_eq(&expected.hidden_state.into_data(), tolerance);
     actual
         .probabilities
-        .unwrap()
         .into_data()
-        .assert_approx_eq(&expected.probabilities.unwrap().into_data(), tolerance);
+        .assert_approx_eq(&expected.probabilities.into_data(), tolerance);
     // The adapters matter: without them the same call returns something else.
-    let change = (actual.hidden_state - absorbed(&plain).unwrap().hidden_state).abs();
+    let change = (actual.hidden_state - run(&plain).unwrap().hidden_state).abs();
     assert!(change.max().into_scalar() > 1e-2);
 
     // A scale beyond F32 would turn into infinity.
     mla.kv_b_proj.adapters[1].scale = 1e39;
-    let error = absorbed(&mla).unwrap_err().to_string();
+    let error = run(&mla).unwrap_err().to_string();
     assert!(error.contains("adapter.tone.scale"), "{error}");
     mla.kv_b_proj.adapters[1].up = Param::from_tensor(Tensor::zeros([1, 13], &device));
-    let error = absorbed(&mla).unwrap_err();
+    let error = run(&mla).unwrap_err();
     assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "adapter.tone.up"));
 }
 
@@ -222,15 +292,15 @@ fn latent_attention_weighs_adapters_per_row() {
         adapter("style", [8, 2, 8], 0.1, 3.0),
         adapter("tone", [8, 1, 8], 0.2, 4.0),
     ];
-    let absorbed = |mla: &MultiLatentAttention<TestBackend>, input| {
+    let both = |mla: &MultiLatentAttention<TestBackend>, input| {
         let history = mla.project_self(input).unwrap();
         let (latent, key) = (
             history.normalized_latent.clone(),
             history.rotated_key.clone(),
         );
         [
-            mla.mix_absorbed(&history, latent.clone(), key.clone(), None, false),
-            mla.mix_unabsorbed(&history, latent, key, None, false),
+            absorbed(mla, &history, latent.clone(), key.clone(), None),
+            reference(mla, &history, latent, key, None),
         ]
         .map(|output| output.unwrap().hidden_state)
     };
@@ -242,7 +312,7 @@ fn latent_attention_weighs_adapters_per_row() {
                     adapter.strength = weights[row];
                 }
             }
-            absorbed(&single, input.clone().narrow(0, row, 1))
+            both(&single, input.clone().narrow(0, row, 1))
         })
         .collect();
     for projection in [&mut mla.kv_b_proj, &mut mla.o_proj] {
@@ -250,7 +320,7 @@ fn latent_attention_weighs_adapters_per_row() {
             adapter.set_row_weights(&weights).unwrap();
         }
     }
-    for (path, output) in absorbed(&mla, input).into_iter().enumerate() {
+    for (path, output) in both(&mla, input).into_iter().enumerate() {
         for (row, expected) in alone.iter().enumerate() {
             output
                 .clone()
@@ -266,14 +336,11 @@ fn latent_attention_weighs_adapters_per_row() {
     let history = mla
         .project_self(Tensor::ones([3, 1, 8], &device))
         .expect("the adapted projections are not evaluated yet");
-    let error = mla
-        .mix_absorbed(
-            &history,
-            history.normalized_latent.clone(),
-            history.rotated_key.clone(),
-            None,
-            false,
-        )
+    let (latent, key) = (
+        history.normalized_latent.clone(),
+        history.rotated_key.clone(),
+    );
+    let error = absorbed(&mla, &history, latent, key, None)
         .unwrap_err()
         .to_string();
     assert!(error.contains("adapter.style.rows"), "{error}");
@@ -320,12 +387,12 @@ fn invalid_config_and_history_shapes_return_contextual_errors() {
         )
         .unwrap();
     assert!(
-        mla.mix_unabsorbed(
+        reference(
+            &mla,
             &projection,
             Tensor::zeros([1, 1, 4], &device),
             Tensor::zeros([1, 1, 1, 2], &device),
-            None,
-            false,
+            None
         )
         .is_err()
     );
@@ -353,16 +420,15 @@ fn public_projection_preserves_legacy_rotary_values() {
             .unwrap()
             .with_rotary(positions.clone(), positions, rope, 5)
             .unwrap();
-        let legacy_output = mla
-            .mix_unabsorbed(
-                &legacy,
-                legacy.normalized_latent.clone(),
-                legacy.rotated_key.clone(),
-                None,
-                false,
-            )
-            .unwrap()
-            .hidden_state;
+        let legacy_output = reference(
+            &mla,
+            &legacy,
+            legacy.normalized_latent.clone(),
+            legacy.rotated_key.clone(),
+            None,
+        )
+        .unwrap()
+        .hidden_state;
         let public_output = mla.attend(public.clone(), None, None, false).unwrap();
         assert_eq!(public_output.into_data(), legacy_output.into_data());
         assert_eq!(
@@ -545,9 +611,10 @@ fn mla_rejects_bad_source_projection_and_masks_before_backend_kernels() {
         )
         .is_err()
     );
+    let points = Layer::encoder(0).self_attention();
     assert!(
-        mla.projection_points(Layer::encoder(0).self_attention())
-            .is_empty()
+        !mla.projection_points(points)
+            .contains(&points.query_latent().info())
     );
 }
 
@@ -839,41 +906,38 @@ fn absorbed_decode_rejects_history_and_expansion_weight_mismatches() {
         ([1, 3, 5], [1, 1, 2, 2]),
         ([1, 3, 5], [1, 1, 3, 4]),
     ] {
-        let error = mla
-            .mix_absorbed(
-                &projection,
-                Tensor::zeros(latent, &device),
-                Tensor::zeros(rotary, &device),
-                None,
-                false,
-            )
-            .unwrap_err();
+        let error = absorbed(
+            &mla,
+            &projection,
+            Tensor::zeros(latent, &device),
+            Tensor::zeros(rotary, &device),
+            None,
+        )
+        .unwrap_err();
         assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "mla.absorbed_history"));
     }
     for query_shape in [[1, 1, 1, 3], [1, 2, 1, 4]] {
         let mut changed = projection.clone();
         changed.query_content = Tensor::ones(query_shape, &device);
-        let error = mla
-            .mix_absorbed(
-                &changed,
-                Tensor::ones([1, 3, 5], &device),
-                Tensor::ones([1, 1, 3, 2], &device),
-                None,
-                false,
-            )
-            .unwrap_err();
-        assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "mla.absorbed_history"));
-    }
-    mla.kv_b_proj.weight = Param::from_tensor(Tensor::zeros([5, 13], &device));
-    let error = mla
-        .mix_absorbed(
-            &projection,
+        let error = absorbed(
+            &mla,
+            &changed,
             Tensor::ones([1, 3, 5], &device),
             Tensor::ones([1, 1, 3, 2], &device),
             None,
-            false,
         )
         .unwrap_err();
+        assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "mla.absorbed_history"));
+    }
+    mla.kv_b_proj.weight = Param::from_tensor(Tensor::zeros([5, 13], &device));
+    let error = absorbed(
+        &mla,
+        &projection,
+        Tensor::ones([1, 3, 5], &device),
+        Tensor::ones([1, 1, 3, 2], &device),
+        None,
+    )
+    .unwrap_err();
     assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "mla.kv_b_proj.weight"));
 }
 
@@ -891,9 +955,13 @@ fn latent_and_rotary_helpers_reject_invalid_channel_widths() {
                 .unwrap_err();
         assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "rope.interleaved_input"));
     }
-    let error = attention_probabilities(
-        Tensor::<TestBackend, 4>::zeros([1, 2, 1, 3], &device),
-        Some(Tensor::zeros([1, 1, 1, 3], &device)),
+    let projection = mla.project_self(Tensor::ones([1, 1, 8], &device)).unwrap();
+    let error = absorbed(
+        &mla,
+        &projection,
+        projection.normalized_latent.clone(),
+        projection.rotated_key.clone(),
+        Some(Tensor::zeros([1, 1, 1, 1], &device)),
     )
     .unwrap_err();
     assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "mla.attention_mask"));
@@ -915,6 +983,7 @@ fn public_attention_matches_scalar_oracle_and_allows_unmasked_pattern_interventi
         query_rotary: Tensor::from_floats([[[[1.0, -1.0]]]], &device),
         normalized_latent: Tensor::from_floats([[[1.0, 0.0], [0.0, 1.0]]], &device),
         rotated_key: Tensor::from_floats([[[[0.0, 1.0], [2.0, 0.0]]]], &device),
+        head_changes: MlaHeadChanges::default(),
     };
     // Content plus rotary scores are [2*1-1, 2*3+2] = [1,8].
     let first_probability = 1.0 / (1.0 + 7.0_f64.exp());
@@ -968,11 +1037,11 @@ proptest::proptest! {
         ).unwrap();
         let exclusions = (0..batch * 2 * queries * keys).map(|i| i32::from((i + mask_phase).is_multiple_of(3))).collect::<Vec<_>>();
         let mask = Tensor::<TestBackend, 4, Int>::from_data(TensorData::new(exclusions, [batch, 2, queries, keys]), &device).bool();
-        let reference = mla.mix_unabsorbed(&projection, projection.normalized_latent.clone(), projection.rotated_key.clone(), Some(mask.clone()), true).unwrap();
-        let absorbed = mla.mix_absorbed(&projection, projection.normalized_latent.clone(), projection.rotated_key.clone(), Some(mask), false).unwrap();
-        proptest::prop_assert!(absorbed.probabilities.is_none());
-        absorbed.hidden_state.into_data().assert_approx_eq::<f32>(&reference.hidden_state.into_data(), Tolerance::absolute(1e-5));
-        let probabilities = reference.probabilities.unwrap().into_data().to_vec::<f32>().unwrap();
+        let expected = reference(&mla, &projection, projection.normalized_latent.clone(), projection.rotated_key.clone(), Some(mask.clone())).unwrap();
+        let folded = absorbed(&mla, &projection, projection.normalized_latent.clone(), projection.rotated_key.clone(), Some(mask)).unwrap();
+        folded.hidden_state.into_data().assert_approx_eq::<f32>(&expected.hidden_state.into_data(), Tolerance::absolute(1e-5));
+        folded.probabilities.into_data().assert_approx_eq::<f32>(&expected.probabilities.to_data(), Tolerance::absolute(1e-5));
+        let probabilities = expected.probabilities.into_data().to_vec::<f32>().unwrap();
         for (row, values) in probabilities.chunks_exact(keys).enumerate() {
             let valid_count = (0..keys).filter(|&key| !(row * keys + key + mask_phase).is_multiple_of(3)).count();
             let total = values.iter().sum::<f32>();
@@ -1113,8 +1182,8 @@ fn per_head_absorbed_reference(
             .expand([batch, heads, keys, config.qk_rope_head_dim])
             .swap_dims(2, 3),
     );
-    let probabilities =
-        attention_probabilities((content + rotary) * config.softmax_scale, mask).unwrap();
+    let scores = (content + rotary) * config.softmax_scale;
+    let probabilities = eager_probabilities(scores, mask.as_ref(), None, None);
     let mixed = probabilities
         .matmul(latent_heads)
         .matmul(value_weight)
@@ -1148,24 +1217,22 @@ fn folded_absorbed_decode_matches_per_head_and_expanded_paths() {
         TensorData::new(exclusions, [2, 4, 1, 6]),
         &device,
     );
-    let absorbed = mla
-        .mix_absorbed(
-            &query,
-            history.normalized_latent.clone(),
-            history.rotated_key.clone(),
-            Some(mask.clone()),
-            true,
-        )
-        .unwrap();
-    let expanded = mla
-        .mix_unabsorbed(
-            &query,
-            history.normalized_latent.clone(),
-            history.rotated_key.clone(),
-            Some(mask.clone()),
-            false,
-        )
-        .unwrap();
+    let absorbed = absorbed(
+        &mla,
+        &query,
+        history.normalized_latent.clone(),
+        history.rotated_key.clone(),
+        Some(mask.clone()),
+    )
+    .unwrap();
+    let expanded = reference(
+        &mla,
+        &query,
+        history.normalized_latent.clone(),
+        history.rotated_key.clone(),
+        Some(mask.clone()),
+    )
+    .unwrap();
     let reference = per_head_absorbed_reference(
         &mla,
         &query,
@@ -1184,7 +1251,6 @@ fn folded_absorbed_decode_matches_per_head_and_expanded_paths() {
     );
     let probabilities = absorbed
         .probabilities
-        .unwrap()
         .narrow(0, 1, 1)
         .into_data()
         .to_vec::<f32>()
@@ -1205,7 +1271,7 @@ fn absorbed_decode_unpacks_a_packed_expansion() {
     let [actual, expected] = [packed, Param::from_tensor(numbers)].map(|weight| {
         mla.kv_b_proj.weight = weight;
         let (latent, key) = (&history.normalized_latent, &history.rotated_key);
-        mla.mix_absorbed(&query, latent.clone(), key.clone(), None, false)
+        absorbed(&mla, &query, latent.clone(), key.clone(), None)
             .unwrap()
             .hidden_state
             .into_data()
@@ -1289,10 +1355,10 @@ fn absorbed_decode_benchmark() {
                     latents.clone(),
                     rotary_keys.clone(),
                     None,
-                    false,
+                    Layer::decoder(0).self_attention(),
+                    &mut Hooks::new(),
                 )
                 .unwrap()
-                .hidden_state
             } else {
                 per_head_absorbed_reference(
                     &mla,
@@ -1315,7 +1381,7 @@ fn absorbed_decode_benchmark() {
 }
 
 /// Builds a `[batch, tokens]` validity mask from row-major flags.
-fn validity(values: &[bool], shape: [usize; 2]) -> Tensor<TestBackend, 2, Bool> {
+pub(super) fn validity(values: &[bool], shape: [usize; 2]) -> Tensor<TestBackend, 2, Bool> {
     Tensor::from_data(TensorData::new(values.to_vec(), shape), &Default::default())
 }
 
@@ -1370,16 +1436,15 @@ fn bounded_reference_attention_matches_the_full_plane() {
     ];
     for mask in masks {
         let visibility = PositionalVisibility::causal_columns(sequence, mask, &device).unwrap();
-        let reference = mla
-            .mix_unabsorbed(
-                &projection,
-                projection.normalized_latent.clone(),
-                projection.rotated_key.clone(),
-                Some(visibility.exclusion(batch, 2, 0..sequence, 0..sequence)),
-                false,
-            )
-            .unwrap()
-            .hidden_state;
+        let reference = reference(
+            &mla,
+            &projection,
+            projection.normalized_latent.clone(),
+            projection.rotated_key.clone(),
+            Some(visibility.exclusion(batch, 2, 0..sequence, 0..sequence)),
+        )
+        .unwrap()
+        .hidden_state;
         for policy in [
             AttentionExecutionPolicy::Unbounded,
             AttentionExecutionPolicy::query_chunked(1, 1 << 20),
@@ -1387,15 +1452,15 @@ fn bounded_reference_attention_matches_the_full_plane() {
             // A score budget of 2 heads * 3 rows * 5 keys forces 3-row chunks.
             AttentionExecutionPolicy::query_chunked(64, 30),
         ] {
-            let bounded = mla
-                .mix_unabsorbed_bounded(
-                    &projection,
-                    projection.normalized_latent.clone(),
-                    projection.rotated_key.clone(),
-                    &visibility,
-                    policy,
-                )
-                .unwrap();
+            let bounded = bounded(
+                &mla,
+                &projection,
+                projection.normalized_latent.clone(),
+                projection.rotated_key.clone(),
+                &visibility,
+                policy,
+            )
+            .unwrap();
             bounded
                 .into_data()
                 .assert_approx_eq::<f32>(&reference.clone().into_data(), Tolerance::absolute(1e-6));
@@ -1403,40 +1468,48 @@ fn bounded_reference_attention_matches_the_full_plane() {
     }
 }
 
-/// Every attention path takes its softmax in F32 and rounds each probability once.
+/// Every attention path forms scores and probabilities in F32 and rounds its contexts once.
 ///
-/// DeepSeek's code calls `softmax(..., dtype=torch.float32)` on scores in the
-/// model dtype and converts the probabilities back. The expected values repeat
-/// these steps. All scores, values, and output weights are multiples of powers
-/// of two that half precision holds exactly, so all four paths must return the
-/// same bits.
+/// PyTorch's `scaled_dot_product_attention`, which Transformers calls by default, does the
+/// same. Queries, keys, values, and output weights are multiples of powers of two that half
+/// precision holds exactly, and F32 holds the scores exactly.
 ///
 /// Keys come in pairs with nearly equal scores and opposite values. The last
 /// token sees all pairs, so its result is a small difference of probabilities.
-/// A softmax in half precision rounds twice, which would change this result by
-/// more than 5 percent.
+/// Rounding the probabilities to the dtype would change it by many times the
+/// accepted rounding of the result.
+///
+/// In a second case another key channel adds 90,000 to every product `q . k`, which changes
+/// no probability. F16 ends at 65,504.
 #[test]
-fn half_precision_attention_takes_its_softmax_in_f32() {
+fn half_precision_attention_is_evaluated_in_f32() {
     /// Number of tokens, which are both queries and keys.
     const TOKENS: usize = 8;
     let device = Default::default();
-    // Every head reads latent 0 as its content key and latents 1 and 2 as values.
+    // Every head reads latents 0 and 3 as its content key and latents 1 and 2 as values.
     let mut expansion = vec![0.0_f32; 5 * 14];
     for head in [0, 7] {
         expansion[head] = 1.0;
+        expansion[3 * 14 + head + 1] = 1.0;
         expansion[14 + head + 3] = 1.0;
         expansion[2 * 14 + head + 4] = 1.0;
     }
-    let mut latents = Vec::new();
-    for token in 0..TOKENS {
-        let score = [-46.0, -45.0, 58.0, 59.0, 80.0, 81.0, 58.0, 59.0][token] / 256.0;
-        let sign = if token % 2 == 0 { 1.0 } else { -1.0 };
-        latents.extend([score, sign, if token < 4 { sign } else { -sign }, 0.0, 0.0]);
-    }
-    let query = (0..2 * TOKENS)
-        .flat_map(|row| [if row < TOKENS { 1.0_f32 } else { 4.0 }, 0.0, 0.0])
-        .collect::<Vec<_>>();
-    for dtype in [DType::F16, DType::BF16] {
+    let half = [DType::F16, DType::BF16];
+    for (dtype, common) in half
+        .into_iter()
+        .flat_map(|dtype| [(dtype, 0.0), (dtype, 300.0)])
+    {
+        let context = format!("{dtype:?}, common part {common}²");
+        let mut latents = Vec::new();
+        for token in 0..TOKENS {
+            let score = [-46.0, -45.0, 58.0, 59.0, 80.0, 81.0, 58.0, 59.0][token] / 256.0;
+            let sign = if token % 2 == 0 { 1.0 } else { -1.0 };
+            let second = if token < 4 { sign } else { -sign };
+            latents.extend([score, sign, second, common, 0.0]);
+        }
+        let query = (0..2 * TOKENS)
+            .flat_map(|row| [if row < TOKENS { 2.0_f32 } else { 4.0 }, common, 0.0])
+            .collect::<Vec<_>>();
         let matrix = |values: &[f32], shape: [usize; 2]| {
             let data = TensorData::new(values.to_vec(), shape);
             Param::from_tensor(Tensor::<TestBackend, 2>::from_data(data, &device).cast(dtype))
@@ -1457,6 +1530,7 @@ fn half_precision_attention_takes_its_softmax_in_f32() {
                 .cast(dtype)
                 .reshape([1, TOKENS, 5]),
             rotated_key: zeros(1),
+            head_changes: MlaHeadChanges::default(),
         };
         let visibility = PositionalVisibility::causal_columns(TOKENS, None, &device).unwrap();
         let mask = visibility.exclusion(1, 2, 0..TOKENS, 0..TOKENS);
@@ -1464,21 +1538,28 @@ fn half_precision_attention_takes_its_softmax_in_f32() {
         let (keys, values) = mla
             .expand_latents(projection.normalized_latent.clone())
             .unwrap();
-        let scores = projection
-            .query_content
-            .clone()
-            .matmul(keys.swap_dims(2, 3))
+        let wide = |tensor: Tensor<TestBackend, 4>| tensor.cast(DType::F32);
+        let scores = wide(projection.query_content.clone())
+            .matmul(wide(keys).swap_dims(2, 3))
             .mul_scalar(0.5)
             .mask_fill(mask.clone(), f32::NEG_INFINITY);
-        assert_eq!(scores.dtype(), dtype);
         let mixed = |probabilities: Tensor<TestBackend, 4>| {
             probabilities
-                .matmul(values.clone())
+                .matmul(wide(values.clone()))
                 .swap_dims(1, 2)
                 .reshape([1, TOKENS, 8])
         };
-        let probabilities = softmax(scores.clone().cast(DType::F32), 3).cast(dtype);
+        let probabilities = softmax(scores, 3);
         let expected = mixed(probabilities.clone());
+        // Whether an output is the F32 result, rounded once.
+        let half_unit = dtype.finfo().unwrap().epsilon as f32 / 2.0;
+        let is_rounded_once = |output: Tensor<TestBackend, 3>| {
+            let bound = expected.clone().abs() * (half_unit * 1.01) + 1e-6;
+            let excess = (output.cast(DType::F32) - expected.clone()).abs() - bound;
+            excess.max().into_scalar() <= 0.0
+        };
+        let rounded = wide(probabilities.clone().cast(dtype));
+        assert!(!is_rounded_once(mixed(rounded)), "{context}");
 
         let history = || {
             (
@@ -1488,42 +1569,30 @@ fn half_precision_attention_takes_its_softmax_in_f32() {
             )
         };
         let (all, latents, rotary) = history();
-        let explicit = mla
-            .mix_unabsorbed(all, latents, rotary, Some(mask.clone()), true)
-            .unwrap();
+        let explicit = reference(&mla, all, latents, rotary, Some(mask.clone())).unwrap();
         let (all, latents, rotary) = history();
-        let absorbed = mla
-            .mix_absorbed(all, latents, rotary, Some(mask), true)
-            .unwrap();
+        let absorbed = absorbed(&mla, all, latents, rotary, Some(mask)).unwrap();
         for (path, output) in [("explicit", explicit), ("absorbed", absorbed)] {
             assert_eq!(
-                output.probabilities.unwrap().into_data(),
-                probabilities.to_data(),
-                "{path} {dtype:?}"
+                output.probabilities.dtype(),
+                DType::F32,
+                "{path}, {context}"
             );
-            assert_eq!(
-                output.hidden_state.into_data(),
-                expected.to_data(),
-                "{path} {dtype:?}"
-            );
+            output
+                .probabilities
+                .into_data()
+                .assert_approx_eq::<f32>(&probabilities.to_data(), Tolerance::rel_abs(1e-6, 1e-7));
+            assert_eq!(output.hidden_state.dtype(), dtype, "{path}, {context}");
+            assert!(is_rounded_once(output.hidden_state), "{path}, {context}");
         }
         let (all, latents, rotary) = history();
         let policy = AttentionExecutionPolicy::query_chunked(3, 1 << 20);
-        let bounded = mla
-            .mix_unabsorbed_bounded(all, latents, rotary, &visibility, policy)
-            .unwrap();
+        let bounded = bounded(&mla, all, latents, rotary, &visibility, policy).unwrap();
         let hooked = mla.attend(projection.clone(), None, None, true).unwrap();
         for (path, output) in [("bounded", bounded), ("hooked", hooked)] {
-            assert_eq!(output.into_data(), expected.to_data(), "{path} {dtype:?}");
+            assert_eq!(output.dtype(), dtype, "{path}, {context}");
+            assert!(is_rounded_once(output), "{path}, {context}");
         }
-
-        let largest = |tensor: Tensor<TestBackend, 3>| {
-            let last = tensor.narrow(1, TOKENS - 1, 1).cast(DType::F32);
-            last.abs().max().into_data().to_vec::<f32>().unwrap()[0]
-        };
-        let error = largest(mixed(softmax(scores, 3)) - expected.clone());
-        let size = largest(expected);
-        assert!(error > 0.05 * size, "{dtype:?}: {error} of {size}");
     }
 }
 
@@ -1538,6 +1607,7 @@ fn cached_visibility_matches_a_bottom_right_causal_suffix() {
         query_rotary: projection.query_rotary.clone().narrow(2, 3, 3),
         normalized_latent: projection.normalized_latent.clone(),
         rotated_key: projection.rotated_key.clone(),
+        head_changes: MlaHeadChanges::default(),
     };
     let visibility = PositionalVisibility::cached(
         Tensor::<TestBackend, 1, Int>::arange(3..6, &device).reshape([1, 3]),
@@ -1546,21 +1616,21 @@ fn cached_visibility_matches_a_bottom_right_causal_suffix() {
         None,
         vec![4, 5, 6],
     );
-    let expected = mla
-        .mix_unabsorbed(
-            &query,
-            projection.normalized_latent.clone(),
-            projection.rotated_key.clone(),
-            Some(bottom_right_causal_mask(1, 2, 3, 6, &device).unwrap()),
-            false,
-        )
-        .unwrap()
-        .hidden_state;
+    let expected = reference(
+        &mla,
+        &query,
+        projection.normalized_latent.clone(),
+        projection.rotated_key.clone(),
+        Some(bottom_right_causal_mask(1, 2, 3, 6, &device).unwrap()),
+    )
+    .unwrap()
+    .hidden_state;
     for policy in [
         AttentionExecutionPolicy::Unbounded,
         AttentionExecutionPolicy::query_chunked(1, 1 << 20),
     ] {
-        mla.mix_unabsorbed_bounded(
+        bounded(
+            &mla,
             &query,
             projection.normalized_latent.clone(),
             projection.rotated_key.clone(),
@@ -1615,15 +1685,15 @@ fn visibility_metadata_is_validated_before_attention() {
     }
     let (mla, _) = deterministic_mla(None);
     let projection = rotated_projection(&mla, 1, 3);
-    let error = mla
-        .mix_unabsorbed_bounded(
-            &projection,
-            projection.normalized_latent.clone(),
-            projection.rotated_key.clone(),
-            &PositionalVisibility::cached(positions(3), None, positions(3), None, vec![1, 2]),
-            AttentionExecutionPolicy::default(),
-        )
-        .unwrap_err();
+    let error = bounded(
+        &mla,
+        &projection,
+        projection.normalized_latent.clone(),
+        projection.rotated_key.clone(),
+        &PositionalVisibility::cached(positions(3), None, positions(3), None, vec![1, 2]),
+        AttentionExecutionPolicy::default(),
+    )
+    .unwrap_err();
     assert!(matches!(error, Error::Shape { tensor, .. } if tensor == "mla.visibility"));
 }
 
@@ -1650,28 +1720,28 @@ fn bounded_reference_attention_is_differentiable_under_any_policy() {
         )
         .unwrap();
     let visibility = PositionalVisibility::causal_columns(4, None, &device).unwrap();
-    let output = mla
-        .mix_unabsorbed_bounded(
-            &projection,
-            projection.normalized_latent.clone(),
-            projection.rotated_key.clone(),
-            &visibility,
-            AttentionExecutionPolicy::query_chunked(1, 1 << 20),
-        )
-        .unwrap();
+    let output = bounded(
+        &mla,
+        &projection,
+        projection.normalized_latent.clone(),
+        projection.rotated_key.clone(),
+        &visibility,
+        AttentionExecutionPolicy::query_chunked(1, 1 << 20),
+    )
+    .unwrap();
     let gradients = output.sum().backward();
     assert!(hidden.grad(&gradients).is_some());
 
     // The autodiff substitution never hides an invalid policy.
-    let error = mla
-        .mix_unabsorbed_bounded(
-            &projection,
-            projection.normalized_latent.clone(),
-            projection.rotated_key.clone(),
-            &visibility,
-            AttentionExecutionPolicy::query_chunked(0, 1 << 20),
-        )
-        .unwrap_err();
+    let error = bounded(
+        &mla,
+        &projection,
+        projection.normalized_latent.clone(),
+        projection.rotated_key.clone(),
+        &visibility,
+        AttentionExecutionPolicy::query_chunked(0, 1 << 20),
+    )
+    .unwrap_err();
     assert!(
         matches!(&error, Error::Configuration { field, .. }
             if field == "attention.execution.max_query_tokens"),
@@ -1721,58 +1791,68 @@ fn windowed_suffix_visibility_matches_the_scalar_rule() {
     assert!(PositionalVisibility::<TestBackend>::suffix(3, 2, &device).is_err());
 }
 
-/// Reference history whose batch, rank, or rotary extent disagrees with the queries is rejected.
+/// Histories whose extents disagree with the layer or the queries are rejected.
 ///
-/// Both the full-plane and the bounded reference paths check the latent
-/// history `[batch, key, kv_lora_rank]` and the rotated keys
-/// `[batch, 1, key, qk_rope_head_dim]` against the projected queries before
-/// expanding any key or value head.
+/// The bounded kernel checks a compressed history, latents `[batch, key, kv_lora_rank]` and
+/// rotated keys `[batch, 1, key, qk_rope_head_dim]`, and an expanded one, keys and values
+/// `[batch, head, key, width]`, before it expands or multiplies anything. A complete plane
+/// for hooks goes through the same check.
 #[test]
 fn unabsorbed_history_extents_are_validated_on_both_reference_paths() {
-    let (mla, _) = deterministic_mla(None);
+    let (mla, device) = deterministic_mla(None);
     let projection = rotated_projection(&mla, 1, 3);
-    let latents = projection.normalized_latent.clone();
-    let rotary = projection.rotated_key.clone();
-    let cases = [
-        (
-            "latent batch",
-            Tensor::cat(vec![latents.clone(), latents.clone()], 0),
-            rotary.clone(),
-        ),
-        (
-            "latent rank",
-            latents.clone().narrow(2, 0, 4),
-            rotary.clone(),
-        ),
-        (
-            "rotary keys",
-            latents.clone(),
-            rotary.clone().narrow(2, 0, 2),
-        ),
-    ];
-    let device = Default::default();
-    for (case, history, rotated) in cases {
-        let error = mla
-            .mix_unabsorbed(&projection, history.clone(), rotated.clone(), None, false)
-            .unwrap_err();
-        assert!(
-            matches!(&error, Error::Shape { tensor, .. } if tensor == "mla.unabsorbed_history"),
-            "{case}: {error:?}"
-        );
-        let visibility = PositionalVisibility::causal_columns(3, None, &device).unwrap();
-        let error = mla
-            .mix_unabsorbed_bounded(
-                &projection,
-                history,
-                rotated,
-                &visibility,
-                AttentionExecutionPolicy::default(),
-            )
-            .unwrap_err();
-        assert!(
-            matches!(&error, Error::Shape { tensor, .. } if tensor == "mla.unabsorbed_history"),
-            "bounded {case}: {error:?}"
-        );
+    let latents = |shape: [usize; 3], rotary: [usize; 4]| MlaHistory::Latents {
+        latents: Tensor::zeros(shape, &device),
+        rotary: Tensor::zeros(rotary, &device),
+    };
+    let expanded = |keys: [usize; 4], values: [usize; 4]| {
+        MlaHistory::Expanded(ExpandedKeys {
+            keys: Tensor::zeros(keys, &device),
+            values: Tensor::zeros(values, &device),
+        })
+    };
+    let visibility = PositionalVisibility::causal_columns(3, None, &device).unwrap();
+    let policy = AttentionExecutionPolicy::default();
+    let chunked = |history: MlaHistory<TestBackend>| {
+        let points = Layer::decoder(0).self_attention();
+        let hooks = &mut Hooks::new();
+        mla.mix_unabsorbed(&projection, history, &visibility, policy, points, hooks)
+    };
+    let complete = |history: MlaHistory<TestBackend>| {
+        mixed(&mla, |points, hooks| {
+            mla.mix_unabsorbed(&projection, history, &visibility, policy, points, hooks)
+        })
+    };
+    // Two heads of 3 + 2 key and 4 value channels, rank five.
+    for history in [
+        latents([1, 3, 5], [1, 1, 3, 2]),
+        expanded([1, 2, 3, 5], [1, 2, 3, 4]),
+    ] {
+        chunked(history.clone()).unwrap();
+        complete(history).unwrap();
+    }
+    for (case, history) in [
+        ("latent batch", latents([2, 3, 5], [1, 1, 3, 2])),
+        ("latent rank", latents([1, 3, 4], [1, 1, 3, 2])),
+        ("rotary heads", latents([1, 3, 5], [1, 2, 3, 2])),
+        ("rotary keys", latents([1, 3, 5], [1, 1, 2, 2])),
+        ("rotary width", latents([1, 3, 5], [1, 1, 3, 4])),
+        ("key batch", expanded([2, 2, 3, 5], [1, 2, 3, 4])),
+        ("key heads", expanded([1, 1, 3, 5], [1, 2, 3, 4])),
+        ("key width", expanded([1, 2, 3, 3], [1, 2, 3, 4])),
+        ("value heads", expanded([1, 2, 3, 5], [1, 1, 3, 4])),
+        ("value keys", expanded([1, 2, 3, 5], [1, 2, 2, 4])),
+        ("value width", expanded([1, 2, 3, 5], [1, 2, 3, 5])),
+    ] {
+        for error in [
+            chunked(history.clone()).unwrap_err(),
+            complete(history).unwrap_err(),
+        ] {
+            assert!(
+                matches!(&error, Error::Shape { tensor, .. } if tensor == "mla.unabsorbed_history"),
+                "{case}: {error:?}"
+            );
+        }
     }
 }
 
