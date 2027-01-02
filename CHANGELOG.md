@@ -653,6 +653,15 @@ code written against unreleased sources.
 
 ### Fixed
 
+- Sampling with `top_p` below 1 on GPUs drew from the wrong tokens, without an
+  error. With one text, usually only the most likely token was left, so the
+  output was greedy. In a batch, every text after the first lost all its tokens
+  and got token 0 with a log probability of NaN. The filter used `scatter_nd`,
+  which in Burn 0.21 reads other elements than it should on GPUs when its input
+  has several batch axes
+  ([docs/upstream/24](docs/upstream/24-cubecl-scatter-nd-batch-axes.md)).
+  Measured on Metal; CUDA and ROCm run the same kernel. Greedy decoding, top-k or
+  min-p alone, and everything on the CPU were right.
 - Wrong results on GPUs from reshaped views. When a view (a slice, or a
   transposed or expanded tensor) ends in an extent of one and gains a dimension
   anywhere but in front, Burn 0.21's CubeCL backends read other elements of the
