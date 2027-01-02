@@ -276,9 +276,10 @@ against the equations behind the names:
 
 A gated MLP multiplies two hidden vectors, and `mlp.hook_post` means their
 product. Published names do not resolve to it yet; that is why `mlp.hook_post`
-exists only for GPT-2, Pythia, and Nemotron-H. The Llama family, Gemma, and
-composed models do emit the product, as `Layer::decoder(L).mlp_neurons()`; attach
-to that point directly, as below. `ln2.hook_normalized` of a LayerNorm depends on
+exists only for GPT-2, Pythia, and Nemotron-H. But composed models and every other
+family except Muse Glimmer emit the product in their dense MLPs, as
+`Layer::decoder(L).mlp_neurons()`; attach to that point directly, as below. Expert
+layers have `expert_neurons()` instead. `ln2.hook_normalized` of a LayerNorm depends on
 whether TransformerLens folded the learned weights, which few files say. Muse
 Glimmer's own points `decoder.layers.L.post_attention_norm` and
 `decoder.layers.L.post_feedforward_norm` hold what the residual stream

@@ -455,7 +455,9 @@ times what the stateless pass changes there when its embedding moves by one unit
 in the last place. The test's documentation lists the differences of SmolLM-135M
 and Qwen3.5-0.8B on Flex and Metal. The first three layers of DeepSeek-V2-Lite (one
 dense, two sparse) also pass on Flex on x86-64: the largest differences are `5.4e-7`
-in F32, `6.4e-3` in BF16, and `6.1e-3` in F16.
+in F32, `6.4e-3` in BF16, and `6.1e-3` in F16. So do the first two layers of
+Qwen3-30B-A3B (both sparse, with a vocabulary cut to 16,384 tokens): `5.1e-7` in F32,
+`1.4e-3` in BF16, and `1.8e-3` in F16.
 
 The points inside recurrent mixers and experts have gates without a bundle as well.
 They are ignored unit tests, because they need the crate's F64 evaluation of the

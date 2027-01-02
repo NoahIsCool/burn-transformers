@@ -989,6 +989,14 @@ code written against unreleased sources.
   computed there, and an edit could change it. A point that an action reads is
   zero at padding now, as in a complete pass. Results at tokens were never
   affected.
+- Attention policies in staged passes of Qwen3-MoE and Nemotron-H take the place
+  of a block's window, as in the other families. The window stayed beside the
+  policy, so a policy could not show a token anything outside it. Published
+  checkpoints of these families have no window.
+- Random parameters of new models: a first pass with hooks on the experts of
+  Qwen3-MoE, gpt-oss, DeepSeek, or Nemotron-H draws the same parameters from a
+  seed as a plain pass does. Listing the activation points of a model draws
+  none; before, it drew the up projection of every dense network.
 - Hooks in cached passes: a capture of `self_attention().head_output()` that
   covers nothing but padding could not be read (`capture is unavailable; no
   pass emitted or skipped its point`) when another action made the same passes

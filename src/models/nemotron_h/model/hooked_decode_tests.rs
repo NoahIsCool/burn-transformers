@@ -1007,3 +1007,16 @@ fn a_recurrent_model_refuses_the_attention_option() {
     }
     assert_eq!(state.lengths(), [0]);
 }
+
+/// A policy of a staged run takes the place of causality and of the window in its block.
+#[test]
+fn policies_conform() {
+    use crate::models::shared::hook_conformance::assert_policies_conform;
+    let rows: [&[Option<i64>]; 2] = [
+        &[None, Some(12), Some(5), Some(30), Some(9), Some(21)],
+        &[Some(17), Some(8), None, Some(11), Some(4), None],
+    ];
+    for schedule in Schedule::ATTENDING {
+        assert_policies_conform(&schedule.model(59), &HookCase::new(&rows, 4));
+    }
+}
