@@ -895,8 +895,9 @@ code written against unreleased sources.
   matrix products in F32 than in F16: SmolLM-135M in F16 decodes 28 tokens per second on
   an M3 Max instead of 42, and reads a prompt of 512 tokens at 9,600 instead of 11,600
   tokens per second. F32 models are as fast as before. On an NVIDIA L40S, SmolLM-135M in
-  F16 decodes 57.4 tokens per second, after 59.9 on December 24. All changes since then are
-  in that difference ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-january-2)).
+  F16 decodes 57.4 tokens per second, after 59.9 on December 24 on another machine of the
+  same kind. All changes since then are in that difference
+  ([CUDA campaign](RELEASE_GATES.md#cuda-campaign-january-2)).
 - Attention: the eager graph (`AttentionPrecisionMode::EagerFp32Softmax`)
   multiplies F16 and BF16 `Q K^T` by the unrounded score scale in F32 and
   rounds once, as Transformers' eager `torch.matmul(query, key.T) * scaling`
